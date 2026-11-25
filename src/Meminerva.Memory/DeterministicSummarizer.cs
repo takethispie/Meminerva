@@ -66,13 +66,22 @@ public sealed class DeterministicSummarizer : ISummarizer
     private static void BuildDomain(StringBuilder sb, NeighborhoodContext ctx)
     {
         var t = ctx.Target;
-        if (!string.IsNullOrWhiteSpace(t.Documentation)) sb.Append(t.Documentation!.TrimEnd('.') + ". ");
-        var owner = ctx.DeclaringType?.Name ?? t.Name;
         var ns = t.Namespace ?? "(global)";
-        sb.Append($"Part of {ns}; declared on {owner}.");
+        // A member is named by its declaring type; a type is named by itself.
+        var owner = t.Kind == NodeKind.Member ? ctx.DeclaringType?.Name ?? ns : t.Name;
+
+        // Lead with the qualified name: otherwise every member of a type produces identical
+        // text, and rolling those up just concatenates duplicates.
+        sb.Append(t.Kind == NodeKind.Member ? $"{owner}.{t.Name}" : owner);
+        sb.Append($" ({ns}).");
 
         var concept = DomainConceptExtractor.InferConceptName(ctx);
         sb.Append($" Domain concept: {concept}.");
+
+        if (!string.IsNullOrWhiteSpace(t.Documentation)) sb.Append($" Documented as: {t.Documentation}");
+
+        var callees = ctx.Callees.Select(c => c.Name).Distinct().Take(6).ToList();
+        if (callees.Count > 0) sb.Append($" Works via: {string.Join(", ", callees)}.");
 
         var callers = ctx.Callers.Select(c => c.Name).Distinct().Take(6).ToList();
         if (callers.Count > 0) sb.Append($" Reached from: {string.Join(", ", callers)}.");

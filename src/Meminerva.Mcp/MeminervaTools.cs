@@ -1,0 +1,237 @@
+using System.ComponentModel;
+using System.Text;
+using Meminerva.Core.Model;
+using Meminerva.Memory;
+using Meminerva.Query;
+using ModelContextProtocol.Server;
+
+namespace Meminerva.Mcp;
+
+/// <summary>
+/// The query surface exposed to coding agents. Tools map onto <see cref="MemoryQueryEngine"/>:
+/// structured traversal for impact questions, semantic recall for "where is X" questions.
+/// Symbol ids are always echoed so the model can chain calls.
+/// </summary>
+[McpServerToolType]
+public sealed class MeminervaTools
+{
+    private readonly MeminervaIndex _index;
+
+    public MeminervaTools(MeminervaIndex index) => _index = index;
+
+    [McpServerTool(Name = "meminerva_find_symbol")]
+    [Description("Resolve a fuzzy name (type, method, property, namespace) to symbol ids in the indexed C# codebase. " +
+                 "Start here when you do not know the exact symbol id that other tools require.")]
+    public string FindSymbol(
+        [Description("Name or partial name to look for, e.g. 'PlaceOrder' or 'IPaymentGateway'.")] string query,
+        [Description("Maximum results to return.")] int limit = 10)
+    {
+        if (!TryEngine(out var engine, out var error)) return error;
+        var hits = engine.FindSymbol(query, Math.Clamp(limit, 1, 50));
+        if (hits.Count == 0) return $"No symbol matched '{query}'.";
+
+        var sb = new StringBuilder($"Symbols matching '{query}':");
+        foreach (var hit in hits)
+            sb.Append('\n').Append($"  {hit.Score:F2}  {hit.Node.Kind}  {hit.Node.FullName}  [{hit.Node.Id}]");
+        return sb.ToString();
+    }
+
+    [McpServerTool(Name = "meminerva_get_callers")]
+    [Description("Symbols that call the given symbol (its dependents). Use this for impact analysis: " +
+                 "'what breaks if I change this?'. Pass an exact symbol id.")]
+    public string GetCallers(
+        [Description("Exact symbol id, as returned by meminerva_find_symbol.")] string symbolId,
+        [Description("How many call levels to walk (1 = direct callers).")] int depth = 1)
+    {
+        if (!TryEngine(out var engine, out var error)) return error;
+        return Render("callers of", symbolId, engine.GetCallers(symbolId, Math.Clamp(depth, 1, 5)));
+    }
+
+    [McpServerTool(Name = "meminerva_get_callees")]
+    [Description("Symbols that the given symbol calls. Use this to see what an implementation depends on. " +
+                 "Pass an exact symbol id.")]
+    public string GetCallees(
+        [Description("Exact symbol id, as returned by meminerva_find_symbol.")] string symbolId,
+        [Description("How many call levels to walk (1 = direct callees).")] int depth = 1)
+    {
+        if (!TryEngine(out var engine, out var error)) return error;
+        return Render("callees of", symbolId, engine.GetCallees(symbolId, Math.Clamp(depth, 1, 5)));
+    }
+
+    [McpServerTool(Name = "meminerva_get_implementations")]
+    [Description("Types that implement the given interface, or members that override the given virtual/abstract member.")]
+    public string GetImplementations(
+        [Description("Exact symbol id of the interface, base type or virtual member.")] string symbolId)
+    {
+        if (!TryEngine(out var engine, out var error)) return error;
+        return Render("implementations of", symbolId, engine.GetImplementations(symbolId));
+    }
+
+    [McpServerTool(Name = "meminerva_get_usage")]
+    [Description("Every indexed reference to a symbol: call sites, type usages and return positions. " +
+                 "Broader than meminerva_get_callers.")]
+    public string GetUsage(
+        [Description("Exact symbol id.")] string symbolId)
+    {
+        if (!TryEngine(out var engine, out var error)) return error;
+        return Render("usages of", symbolId, engine.GetUsage(symbolId));
+    }
+
+    [McpServerTool(Name = "meminerva_get_members")]
+    [Description("Members (methods, properties, fields, events) declared by a type.")]
+    public string GetMembers(
+        [Description("Exact symbol id of the type.")] string typeId)
+    {
+        if (!TryEngine(out var engine, out var error)) return error;
+        return Render("members of", typeId, engine.GetMembers(typeId));
+    }
+
+    [McpServerTool(Name = "meminerva_get_neighborhood")]
+    [Description("Structural context of a symbol plus its generated summaries (technical, implementation, domain, role). " +
+                 "Use this to understand what a symbol does AND how it fits into the codebase.")]
+    public string GetNeighborhood(
+        [Description("Exact symbol id.")] string symbolId,
+        [Description("How many call levels around the symbol to include.")] int hops = 1)
+    {
+        if (!TryEngine(out var engine, out var error)) return error;
+        var ctx = new NeighborhoodBuilder(engine.Graph).Build(symbolId, Math.Clamp(hops, 1, 3));
+        var sb = new StringBuilder();
+
+        sb.Append($"Target: {ctx.Target.Kind} {ctx.Target.FullName} [{ctx.Target.Id}]");
+        if (ctx.Target.Signature is not null) sb.Append('\n').Append($"Signature: {ctx.Target.Signature}");
+        if (ctx.DeclaringType is not null) sb.Append('\n').Append($"Declared on: {ctx.DeclaringType.Name} [{ctx.DeclaringType.Id}]");
+        if (ctx.Documentation is not null) sb.Append('\n').Append($"XML doc: {ctx.Documentation}");
+
+        AppendSummaries(sb, engine.Graph, symbolId);
+
+        AppendList(sb, "Called by", ctx.Callers);
+        AppendList(sb, "Calls", ctx.Callees);
+        AppendList(sb, "Related types", ctx.BaseTypes);
+        AppendList(sb, "Namespace peers", ctx.NamespacePeers.Take(10).ToList());
+
+        if (!string.IsNullOrWhiteSpace(ctx.SourceExcerpt))
+            sb.Append("\n\nSource:\n").Append(ctx.SourceExcerpt);
+
+        return sb.ToString();
+    }
+
+    [McpServerTool(Name = "meminerva_recall")]
+    [Description("Semantic + graph retrieval across the whole codebase. Use for open questions such as " +
+                 "'how does authentication work' or 'where is pricing calculated'. Returns the best-matching " +
+                 "generated summaries plus the symbols and call graph around them.")]
+    public async Task<string> Recall(
+        [Description("The natural-language question.")] string question,
+        [Description("How many graph hops to expand from the best matches.")] int hops = 1,
+        [Description("Maximum summaries and seeds to return.")] int limit = 5)
+    {
+        if (!TryEngine(out var engine, out var error)) return error;
+
+        var result = await engine.QueryAsync(question, Math.Clamp(hops, 1, 3), Math.Clamp(limit, 1, 20));
+
+        var sb = new StringBuilder($"Question: {question}");
+
+        if (result.Summaries.Count == 0)
+            sb.Append("\n\nNo summaries matched. If the index has no summaries yet, run 'meminerva summarize'.");
+        else
+        {
+            sb.Append("\n\nBest matching summaries:");
+            foreach (var hit in result.Summaries)
+                sb.Append('\n').Append($"  {hit.Score:F2}  [{hit.Summary.Layer}]  {hit.Summary.OwnerId}")
+                  .Append('\n').Append($"      {Trim(hit.Summary.Text, 300)}");
+        }
+
+        if (result.Seeds.Count > 0)
+        {
+            sb.Append("\n\nMatching symbols:");
+            foreach (var seed in result.Seeds)
+                sb.Append('\n').Append($"  {seed.Node.Kind}  {seed.Node.FullName}  [{seed.Node.Id}]");
+        }
+
+        if (result.Neighborhood.Count > 0)
+        {
+            sb.Append($"\n\nConnected symbols ({result.Neighborhood.Count}):");
+            foreach (var node in result.Neighborhood.Take(30))
+                sb.Append('\n').Append($"  {node.Kind}  {node.FullName}  [{node.Id}]");
+        }
+
+        return sb.ToString();
+    }
+
+    [McpServerTool(Name = "meminerva_list_concepts")]
+    [Description("Domain concepts extracted from the codebase and the types that implement them. " +
+                 "Useful for mapping business vocabulary onto code.")]
+    public string ListConcepts(
+        [Description("Filter concepts by substring (case-insensitive). Empty lists all.")] string filter = "")
+    {
+        if (!TryEngine(out var engine, out var error)) return error;
+        var concepts = engine.Graph.Concepts.Values
+            .Where(c => string.IsNullOrWhiteSpace(filter) || c.Name.Contains(filter, StringComparison.OrdinalIgnoreCase))
+            .OrderBy(c => c.Name)
+            .ToList();
+
+        if (concepts.Count == 0) return "No domain concepts found. Run 'meminerva summarize' to extract them.";
+
+        var sb = new StringBuilder($"Domain concepts ({concepts.Count}):");
+        foreach (var concept in concepts)
+            sb.Append('\n').Append($"  {concept.Name}: {concept.Definition}");
+        return sb.ToString();
+    }
+
+    [McpServerTool(Name = "meminerva_graph_stats")]
+    [Description("Statistics about the current index: node/edge/summary counts and whether semantic search is available.")]
+    public string GraphStats()
+    {
+        var sb = new StringBuilder();
+        if (_index.Graph is null) return _index.Status;
+
+        var graph = _index.Graph;
+        sb.Append($"Root: {graph.Root}")
+          .Append('\n').Append($"Indexed at: {graph.IndexedAt:u}")
+          .Append('\n').Append($"Nodes: {graph.Nodes.Count}  Edges: {graph.Edges.Count}  " +
+                               $"Summaries: {graph.Summaries.Count}  Concepts: {graph.Concepts.Count}")
+          .Append('\n').Append(_index.Status);
+        return sb.ToString();
+    }
+
+    private bool TryEngine(out MemoryQueryEngine engine, out string error)
+    {
+        var resolved = _index.Engine;
+        if (resolved is null)
+        {
+            engine = null!;
+            error = _index.Status;
+            return false;
+        }
+        engine = resolved;
+        error = string.Empty;
+        return true;
+    }
+
+    private static string Render(string what, string symbolId, IReadOnlyList<GraphNode> nodes)
+    {
+        if (nodes.Count == 0) return $"No {what} {symbolId} found.";
+        var sb = new StringBuilder($"{nodes.Count} {what} {symbolId}:");
+        foreach (var node in nodes)
+            sb.Append('\n').Append($"  {node.Kind}  {node.FullName}  [{node.Id}]");
+        return sb.ToString();
+    }
+
+    private static void AppendList(StringBuilder sb, string label, IReadOnlyList<GraphNode> nodes)
+    {
+        if (nodes.Count == 0) return;
+        sb.Append('\n').Append($"{label}: ");
+        sb.Append(string.Join(", ", nodes.Select(n => $"{n.Name} [{n.Id}]")));
+    }
+
+    private static void AppendSummaries(StringBuilder sb, CodeGraph graph, string ownerId)
+    {
+        var summaries = graph.SummariesOf(ownerId).OrderBy(s => s.Layer).ToList();
+        if (summaries.Count == 0) return;
+        sb.Append("\n\nSummaries:");
+        foreach (var summary in summaries)
+            sb.Append('\n').Append($"  [{summary.Layer}] {summary.Text}");
+    }
+
+    private static string Trim(string text, int max) =>
+        text.Length <= max ? text : text[..max] + "...";
+}

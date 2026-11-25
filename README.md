@@ -256,6 +256,53 @@ querying/joining. Both are exercised by the same round-trip tests.
 
 ---
 
+## Using it from a coding agent (MCP)
+
+`Meminerva.Mcp` is a **Model Context Protocol server** over stdio: it loads the index and exposes
+the query surface as tools, so Claude Code / Codex / any MCP client can interrogate the codebase.
+
+```bash
+dotnet build src/Meminerva.Mcp
+# the server reads the index from MEMINERVA_INDEX (default: .meminerva)
+```
+
+Client configuration (e.g. Claude Code's `.mcp.json`):
+
+```json
+{
+  "mcpServers": {
+    "meminerva": {
+      "command": "dotnet",
+      "args": ["C:\\path\\to\\Meminerva\\src\\Meminerva.Mcp\\bin\\Debug\\net10.0\\Meminerva.Mcp.dll"],
+      "env": { "MEMINERVA_INDEX": "C:\\path\\to\\Meminerva\\.meminerva" }
+    }
+  }
+}
+```
+
+Tools (ids are always echoed so the model can chain calls):
+
+| Tool | Use |
+|---|---|
+| `meminerva_find_symbol` | resolve a fuzzy name to symbol ids — start here |
+| `meminerva_get_callers` / `_callees` | dependents / dependencies (impact analysis) |
+| `meminerva_get_implementations` | implementers of an interface, overriders of a member |
+| `meminerva_get_usage` | every indexed reference |
+| `meminerva_get_members` | members of a type |
+| `meminerva_get_neighborhood` | structure **plus** generated summaries for a symbol |
+| `meminerva_recall` | semantic + graph retrieval for open questions |
+| `meminerva_list_concepts` | extracted domain concepts |
+| `meminerva_graph_stats` | index statistics |
+
+A missing index is reported as an actionable message from the tool, not a server crash.
+
+> Embedding provenance matters: `summarize` writes `embeddings.meta.json` recording which
+> provider produced the vectors. The server only uses vectors whose provider matches (and whose
+> dimensions agree) — otherwise it silently falls back to lexical search rather than comparing
+> mismatched vectors, which would corrupt cosine similarity.
+
+---
+
 ## Extending
 
 - **Storage**: `IGraphStore` is pluggable (JSON, SQLite, in-memory ship today). A Postgres

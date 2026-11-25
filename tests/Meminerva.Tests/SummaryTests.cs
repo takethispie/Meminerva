@@ -56,6 +56,26 @@ public class SummaryTests
     }
 
     [Fact]
+    public async Task Member_domain_summaries_are_distinct_and_rollups_stay_bounded()
+    {
+        var graph = Indexed();
+        await new SummaryPipeline(graph, new DeterministicSummarizer()).RunAsync();
+        var orderService = Find(graph, "OrderService");
+
+        // Root cause of repetitive rollups: identical per-member domain text.
+        var memberDomain = graph.Outgoing(orderService.Id, EdgeKind.Contains)
+            .Select(e => graph.Node(e.TargetId))
+            .Where(n => n is { Kind: NodeKind.Member })
+            .Select(m => graph.Summaries[$"{m!.Id}::{SummaryLayer.Domain}"].Text)
+            .ToList();
+        Assert.Equal(memberDomain.Count, memberDomain.Distinct().Count());
+
+        var rollup = graph.Summaries[$"{orderService.Id}::{SummaryLayer.Rollup}"].Text;
+        Assert.Contains("OrderService.PlaceOrder", rollup);
+        Assert.True(rollup.Length < 2000, $"rollup should stay bounded, was {rollup.Length} chars");
+    }
+
+    [Fact]
     public void Extracts_domain_concepts_from_type_names()
     {
         var graph = Indexed();

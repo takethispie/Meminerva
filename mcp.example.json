@@ -1,0 +1,14 @@
+{
+  "_comment": "Example MCP client config for Meminerva. Copy into your client's config (e.g. Claude Code's .mcp.json) and fix the paths. The server speaks MCP over stdio.",
+  "mcpServers": {
+    "meminerva": {
+      "command": "dotnet",
+      "args": [
+        "C:\\Users\\dustcat\\Documents\\repositories\\Meminerva\\src\\Meminerva.Mcp\\bin\\Debug\\net10.0\\Meminerva.Mcp.dll"
+      ],
+      "env": {
+        "MEMINERVA_INDEX": "C:\\Users\\dustcat\\Documents\\repositories\\Meminerva\\.meminerva"
+      }
+    }
+  }
+}

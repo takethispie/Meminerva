@@ -100,6 +100,8 @@ try
             var embedded = await EmbeddingIndexer.BuildAsync(graph, embedder, vectors);
             await store.SaveAsync(graph);
             await vectors.SaveAsync(vectorPath);
+            await EmbeddingMeta.SaveAsync(Path.Combine(artifactDir, "embeddings.meta.json"),
+                new EmbeddingMeta(embedder.Name, embedder.Dimensions));
             Console.WriteLine($"Summaries: {report}");
             Console.WriteLine($"Domain concepts: {graph.Concepts.Count}");
             Console.WriteLine($"Embedded {embedded} summaries ({embedder.Name}).");

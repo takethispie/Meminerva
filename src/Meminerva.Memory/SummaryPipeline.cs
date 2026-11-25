@@ -130,10 +130,12 @@ public sealed class SummaryPipeline
             }
 
             var kind = type.GetMeta("typeKind") ?? "type";
-            var text = childSummaries.Count == 0
+            // De-duplicate: members of one type often share phrasing, and repeating it just
+            // burns the agent's context window.
+            var distinct = childSummaries.Distinct().Take(6).Select(s => Truncate(s, 200)).ToList();
+            var text = distinct.Count == 0
                 ? $"{type.Name} ({kind}). No member summaries available."
-                : $"{type.Name} ({kind}) groups {childSummaries.Count} member(s). "
-                  + string.Join(" ", childSummaries.Take(6));
+                : $"{type.Name} ({kind}) groups {childSummaries.Count} member(s): " + string.Join(" ", distinct);
 
             _graph.Summaries[key] = new SummaryNode
             {
@@ -149,4 +151,7 @@ public sealed class SummaryPipeline
             report.RollupsGenerated++;
         }
     }
+
+    private static string Truncate(string text, int max) =>
+        text.Length <= max ? text : text[..max] + "...";
 }
