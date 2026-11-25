@@ -218,6 +218,11 @@ static void PrintStats(CodeGraph graph)
         Console.WriteLine($"  {group.Key,-16} {group.Count()}");
     Console.WriteLine($"Summaries: {graph.Summaries.Count}");
     Console.WriteLine($"Domain concepts: {graph.Concepts.Count}");
+    if (graph.Diagnostics.Count > 0)
+    {
+        Console.WriteLine($"Index warnings: {graph.Diagnostics.Count}");
+        foreach (var diagnostic in graph.Diagnostics.Take(5)) Console.WriteLine($"  ! {diagnostic}");
+    }
 }
 
 static string Truncate(string text, int max) =>

@@ -45,4 +45,28 @@ public class SqliteStoreTests
             if (File.Exists(path)) File.Delete(path);
         }
     }
+
+    [Fact]
+    public async Task Diagnostics_survive_a_sqlite_round_trip()
+    {
+        var graph = new RoslynCodeIndexer().IndexCompilation(TestCompilation.Create(), "SampleShop");
+        graph.Diagnostics.Add("Failure: project 'Broken' could not be loaded.");
+
+        var path = Path.Combine(Path.GetTempPath(), $"meminerva-diag-{Guid.NewGuid():N}.db");
+        try
+        {
+            var store = new SqliteGraphStore(path);
+            await store.SaveAsync(graph);
+
+            var loaded = await store.LoadAsync();
+
+            Assert.NotNull(loaded);
+            Assert.Contains("Broken", Assert.Single(loaded!.Diagnostics));
+        }
+        finally
+        {
+            if (File.Exists(path)) File.Delete(path);
+        }
+    }
+
 }

@@ -7,7 +7,8 @@ namespace Meminerva.Memory;
 /// <summary>Options for a summarization run.</summary>
 public sealed class SummaryPipelineOptions
 {
-    public string PromptVersion { get; set; } = "v1";
+    // Bump whenever the prompt/grounding changes so existing summaries are seen as stale.
+    public string PromptVersion { get; set; } = "v2";
     public IReadOnlyList<SummaryLayer> Layers { get; set; } = new[]
     {
         SummaryLayer.Technical, SummaryLayer.Implementation, SummaryLayer.Domain, SummaryLayer.Role,

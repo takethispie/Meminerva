@@ -33,6 +33,11 @@ public sealed class RoslynCodeIndexer : ICodeIndexer
         var graph = new CodeGraph { Root = Path.GetFullPath(path) };
         using var workspace = MSBuildWorkspace.Create();
 
+        // Without this, a project that fails to load is silently skipped and the graph simply
+        // comes back smaller - the worst failure mode, because nothing looks wrong.
+        workspace.WorkspaceFailed += (_, e) =>
+            graph.Diagnostics.Add($"{e.Diagnostic.Kind}: {e.Diagnostic.Message}");
+
         string ext = Path.GetExtension(path).ToLowerInvariant();
         Solution solution;
         if (ext == ".sln" || ext == ".slnx")
@@ -49,10 +54,17 @@ public sealed class RoslynCodeIndexer : ICodeIndexer
         {
             ct.ThrowIfCancellationRequested();
             var compilation = await project.GetCompilationAsync(ct).ConfigureAwait(false);
-            if (compilation is null) continue;
+            if (compilation is null)
+            {
+                graph.Diagnostics.Add($"Skipped project '{project.Name}': MSBuild produced no compilation.");
+                continue;
+            }
+
             IndexCompilationCore(graph, compilation, project.Name, options);
         }
 
+        // Workspace failures repeat once per document in the failing project.
+        graph.Diagnostics = graph.Diagnostics.Distinct().ToList();
         graph.RebuildIndexes();
         return graph;
     }
@@ -187,6 +199,14 @@ public sealed class RoslynCodeIndexer : ICodeIndexer
             node.Metadata["isVirtual"] = m.IsVirtual.ToString();
             node.Metadata["isOverride"] = m.IsOverride.ToString();
             node.Metadata["returnsVoid"] = m.ReturnsVoid.ToString();
+        }
+
+        if (member is IFieldSymbol fieldSymbol)
+        {
+            // Lets the summarizer tell real state from compile-time constants: referencing
+            // NodeKind.Member is not "touching state".
+            node.Metadata["isConst"] = fieldSymbol.IsConst.ToString();
+            node.Metadata["isEnumMember"] = (fieldSymbol.ContainingType?.TypeKind == Microsoft.CodeAnalysis.TypeKind.Enum).ToString();
         }
 
         var excerpt = SourceExcerpt(member);
@@ -335,8 +355,14 @@ public sealed class RoslynCodeIndexer : ICodeIndexer
 
         public override void VisitIdentifierName(IdentifierNameSyntax node)
         {
-            // The Name half of `x.Foo` is handled by VisitMemberAccessExpression.
+            // The Name half of `x.Foo` is handled by VisitMemberAccessExpression, and the callee
+            // of `Foo(...)` is already recorded as a Calls edge - neither is a plain reference.
             if (node.Parent is MemberAccessExpressionSyntax access && access.Name == node)
+            {
+                base.VisitIdentifierName(node);
+                return;
+            }
+            if (node.Parent is InvocationExpressionSyntax invocation && invocation.Expression == node)
             {
                 base.VisitIdentifierName(node);
                 return;

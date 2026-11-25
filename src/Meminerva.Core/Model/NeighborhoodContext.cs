@@ -13,6 +13,12 @@ public sealed class NeighborhoodContext
     public List<GraphNode> Callees { get; set; } = new();
     public List<GraphNode> Siblings { get; set; } = new();
     public List<GraphNode> NamespacePeers { get; set; } = new();
+
+    /// <summary>Fields/properties/events/methods the target reads or writes (not calls).</summary>
+    public List<GraphNode> References { get; set; } = new();
+
+    /// <summary>Symbols that read or write the target.</summary>
+    public List<GraphNode> ReferencedBy { get; set; } = new();
     public string? SourceExcerpt { get; set; }
     public string? Documentation { get; set; }
 }

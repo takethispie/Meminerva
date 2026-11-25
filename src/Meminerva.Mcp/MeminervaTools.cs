@@ -190,6 +190,12 @@ public sealed class MeminervaTools
           .Append('\n').Append($"Nodes: {graph.Nodes.Count}  Edges: {graph.Edges.Count}  " +
                                $"Summaries: {graph.Summaries.Count}  Concepts: {graph.Concepts.Count}")
           .Append('\n').Append(_index.Status);
+        if (graph.Diagnostics.Count > 0)
+        {
+            sb.Append('\n').Append($"Index warnings ({graph.Diagnostics.Count}):");
+            foreach (var diagnostic in graph.Diagnostics.Take(5))
+                sb.Append('\n').Append($"  ! {diagnostic}");
+        }
         return sb.ToString();
     }
 

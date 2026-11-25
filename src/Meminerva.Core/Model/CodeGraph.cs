@@ -13,6 +13,13 @@ public sealed class CodeGraph
     public Dictionary<string, SummaryNode> Summaries { get; set; } = new();
     public Dictionary<string, DomainConcept> Concepts { get; set; } = new();
 
+    /// <summary>
+    /// Non-fatal problems seen while building the graph (e.g. a project MSBuild could not
+    /// load). Recorded rather than thrown: a partially indexed graph is still useful, but it
+    /// must never look complete when it is not.
+    /// </summary>
+    public List<string> Diagnostics { get; set; } = new();
+
     private readonly HashSet<string> _edgeKeys = new();
 
     public bool AddNode(GraphNode node)

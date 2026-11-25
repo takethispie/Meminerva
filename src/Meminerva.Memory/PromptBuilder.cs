@@ -48,6 +48,11 @@ public static class PromptBuilder
             sb.AppendLine("Called by: " + string.Join(", ", ctx.Callers.Select(c => $"{c.Name} [{c.Id}]")));
         if (ctx.Callees.Count > 0)
             sb.AppendLine("Calls: " + string.Join(", ", ctx.Callees.Select(c => $"{c.Name} [{c.Id}]")));
+        if (ctx.References.Count > 0)
+            sb.AppendLine("Uses (fields/properties/methods): "
+                + string.Join(", ", ctx.References.Select(r => $"{r.Name} [{r.Id}]")));
+        if (ctx.ReferencedBy.Count > 0)
+            sb.AppendLine("Used by: " + string.Join(", ", ctx.ReferencedBy.Select(r => $"{r.Name} [{r.Id}]")));
         if (ctx.Siblings.Count > 0)
             sb.AppendLine("Type peers: " + string.Join(", ", ctx.Siblings.Select(s => s.Name).Take(12)));
         sb.AppendLine();

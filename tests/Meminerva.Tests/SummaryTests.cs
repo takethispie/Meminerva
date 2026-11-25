@@ -119,4 +119,31 @@ public class SummaryTests
         Assert.NotEmpty(result.Summaries);
         Assert.NotEmpty(result.Seeds);
     }
+
+    [Fact]
+    public async Task Implementation_summary_names_the_state_a_member_touches()
+    {
+        var graph = Indexed();
+        await new SummaryPipeline(graph, new DeterministicSummarizer()).RunAsync();
+
+        var impl = graph.Summaries[$"{Find(graph, "PlaceOrder").Id}::{SummaryLayer.Implementation}"].Text;
+
+        Assert.Contains("Touches state: _notifier", impl);
+        // PlaceOrder only reads its own field, so nothing should land in the other buckets.
+        Assert.DoesNotContain("Also reads:", impl);
+        Assert.DoesNotContain("References methods:", impl);
+    }
+
+    [Fact]
+    public async Task Field_summary_reports_who_uses_it()
+    {
+        var graph = Indexed();
+        await new SummaryPipeline(graph, new DeterministicSummarizer()).RunAsync();
+
+        var domain = graph.Summaries[$"F:Shop.Orders.OrderService._notifier::{SummaryLayer.Domain}"].Text;
+
+        Assert.Contains("Used by:", domain);
+        Assert.Contains("PlaceOrder", domain);
+    }
+
 }

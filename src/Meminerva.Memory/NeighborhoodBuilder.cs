@@ -45,6 +45,16 @@ public sealed class NeighborhoodBuilder
                 .Where(n => n.Namespace == target.Namespace && n.Kind == NodeKind.Type && n.Id != target.Id)
                 .Take(maxPerBucket).ToList();
 
+        ctx.References = _graph.Outgoing(target.Id, EdgeKind.References)
+            .Select(e => _graph.Node(e.TargetId))
+            .Where(n => n is not null).Select(n => n!)
+            .DistinctBy(n => n.Id).Take(maxPerBucket).ToList();
+
+        ctx.ReferencedBy = _graph.Incoming(target.Id, EdgeKind.References)
+            .Select(e => _graph.Node(e.SourceId))
+            .Where(n => n is not null).Select(n => n!)
+            .DistinctBy(n => n.Id).Take(maxPerBucket).ToList();
+
         return ctx;
     }
 

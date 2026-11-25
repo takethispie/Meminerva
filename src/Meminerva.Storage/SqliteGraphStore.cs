@@ -145,9 +145,10 @@ CREATE INDEX IF NOT EXISTS ix_nodes_file ON nodes (source_file);
         await using (var meta = connection.CreateCommand())
         {
             meta.Transaction = transaction;
-            meta.CommandText = "INSERT OR REPLACE INTO meta VALUES ('root',$v),('indexed_at',$t);";
+            meta.CommandText = "INSERT OR REPLACE INTO meta VALUES ('root',$v),('indexed_at',$t),('diagnostics',$d);";
             meta.Parameters.AddWithValue("$v", graph.Root);
             meta.Parameters.AddWithValue("$t", graph.IndexedAt.ToString("O"));
+            meta.Parameters.AddWithValue("$d", JsonSerializer.Serialize(graph.Diagnostics));
             await meta.ExecuteNonQueryAsync(ct);
         }
 
@@ -173,6 +174,7 @@ CREATE INDEX IF NOT EXISTS ix_nodes_file ON nodes (source_file);
                 var value = reader.GetString(1);
                 if (key == "root") graph.Root = value;
                 else if (key == "indexed_at" && DateTimeOffset.TryParse(value, out var at)) graph.IndexedAt = at;
+                else if (key == "diagnostics") graph.Diagnostics = JsonSerializer.Deserialize<List<string>>(value) ?? new();
             }
         }
 

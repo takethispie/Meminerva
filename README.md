@@ -81,6 +81,10 @@ truth is never confused with inference):
 `M:Shop.Orders.OrderService.PlaceOrder(System.Decimal)`. It encodes the signature and
 survives recompilation, unlike file+line. Ids are the stable key for everything downstream.
 
+**Partial indexes are disclosed, never silent.** A project MSBuild cannot load is recorded in
+`CodeGraph.Diagnostics` and surfaced by `meminerva index`, `meminerva stats` and
+`meminerva_graph_stats` — a graph missing a whole project must not look complete.
+
 ---
 
 ## Summaries are layered, grounded, and invalidated

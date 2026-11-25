@@ -108,4 +108,22 @@ public class ProviderTests
             Environment.SetEnvironmentVariable("MEMINERVA_API_KEY", savedKey);
         }
     }
+
+    [Fact]
+    public void Prompt_gives_the_model_reference_grounding_too()
+    {
+        var graph = new RoslynCodeIndexer().IndexCompilation(TestCompilation.Create(), "SampleShop");
+        var ctx = new NeighborhoodBuilder(graph).Build("M:Shop.Orders.OrderService.PlaceOrder(System.Decimal)");
+
+        var prompt = PromptBuilder.Build(new SummaryRequest
+        {
+            Target = ctx.Target,
+            Layer = SummaryLayer.Implementation,
+            Context = ctx,
+        });
+
+        Assert.Contains("Uses (fields/properties/methods):", prompt);
+        Assert.Contains("_notifier", prompt);
+    }
+
 }

@@ -61,6 +61,28 @@ public sealed class DeterministicSummarizer : ISummarizer
             .Select(c => c.DeclaringTypeId!)
             .Distinct().Count();
         if (types > 0) sb.Append($" Interacts with {types} type(s).");
+
+        // Only non-constant fields/properties/events of the declaring type count as this
+        // member's own state; enum constants and members reached through a parameter do not.
+        var dataMembers = ctx.References
+            .Where(r => r.GetMeta("memberKind") is "Field" or "Property" or "Event")
+            .Where(r => r.GetMeta("isConst") != "True" && r.GetMeta("isEnumMember") != "True")
+            .ToList();
+
+        var state = dataMembers
+            .Where(r => r.DeclaringTypeId is not null && r.DeclaringTypeId == ctx.Target.DeclaringTypeId)
+            .Select(r => r.Name).Distinct().Take(8).ToList();
+        if (state.Count > 0) sb.Append($" Touches state: {string.Join(", ", state)}.");
+
+        var externalReads = dataMembers
+            .Where(r => r.DeclaringTypeId is null || r.DeclaringTypeId != ctx.Target.DeclaringTypeId)
+            .Select(r => r.Name).Distinct().Take(8).ToList();
+        if (externalReads.Count > 0) sb.Append($" Also reads: {string.Join(", ", externalReads)}.");
+
+        var methodGroups = ctx.References
+            .Where(r => r.GetMeta("memberKind") == "Method")
+            .Select(r => r.Name).Distinct().Take(6).ToList();
+        if (methodGroups.Count > 0) sb.Append($" References methods: {string.Join(", ", methodGroups)}.");
     }
 
     private static void BuildDomain(StringBuilder sb, NeighborhoodContext ctx)
@@ -85,6 +107,9 @@ public sealed class DeterministicSummarizer : ISummarizer
 
         var callers = ctx.Callers.Select(c => c.Name).Distinct().Take(6).ToList();
         if (callers.Count > 0) sb.Append($" Reached from: {string.Join(", ", callers)}.");
+
+        var usedBy = ctx.ReferencedBy.Select(r => r.Name).Distinct().Take(6).ToList();
+        if (usedBy.Count > 0) sb.Append($" Used by: {string.Join(", ", usedBy)}.");
 
         if (ctx.BaseTypes.Count > 0)
             sb.Append($" Related types: {string.Join(", ", ctx.BaseTypes.Select(b => b.Name).Take(6))}.");
