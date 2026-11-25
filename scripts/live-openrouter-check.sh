@@ -14,16 +14,59 @@
 
 set -euo pipefail
 
+# If anything aborts, say so instead of vanishing (a silent exit is the #1 confusion here).
+trap 'rc=$?; echo "" >&2; echo "!! aborted at line $LINENO (exit $rc)" >&2' ERR
+
+FULL=0
+KEY_FILE=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --full) FULL=1 ;;
+        --key-file) KEY_FILE="${2:-}"; shift ;;
+        --key-file=*) KEY_FILE="${1#*=}" ;;
+        -h|--help) awk 'NR==1{next} /^[^#]/{exit} {print}' "$0"; exit 0 ;;
+        *) echo "unknown option: $1 (try --help)" >&2; exit 2 ;;
+    esac
+    shift
+done
+
 BASE_URL="${MEMINERVA_BASE_URL:-https://openrouter.ai/api/v1}"
 CHAT_MODEL="${MEMINERVA_CHAT_MODEL:-openai/gpt-4o-mini}"
 EMBED_MODEL="${MEMINERVA_EMBED_MODEL:-openai/text-embedding-3-small}"
 
-if [ -z "${MEMINERVA_API_KEY:-}" ]; then
-    read -rsp "OpenRouter API key (input hidden): " MEMINERVA_API_KEY
-    echo
+# --- obtain the key, without ever echoing it -------------------------------------
+if [ -z "${MEMINERVA_API_KEY:-}" ] && [ -n "$KEY_FILE" ]; then
+    if [ ! -f "$KEY_FILE" ]; then
+        echo "key file not found: $KEY_FILE" >&2
+        exit 2
+    fi
+    MEMINERVA_API_KEY="$(tr -d '\r\n' < "$KEY_FILE")"
 fi
+
 if [ -z "${MEMINERVA_API_KEY:-}" ]; then
-    echo "no key provided" >&2
+    if [ -t 0 ]; then
+        # '-s' hides input. The '|| true' matters: read returns non-zero at EOF, and under
+        # 'set -e' that would kill the script with no output at all.
+        read -rsp "OpenRouter API key (input hidden): " MEMINERVA_API_KEY || true
+        echo
+    else
+        # stdin is not a terminal: double-click, wrapper script, pipe, or CI.
+        MEMINERVA_API_KEY="$(tr -d '\r\n')"
+    fi
+fi
+
+if [ -z "${MEMINERVA_API_KEY:-}" ]; then
+    cat >&2 <<'USAGE'
+No API key supplied.
+
+Pick one:
+  1) interactive:  bash scripts/live-openrouter-check.sh           (prompts, hidden input)
+  2) piped:        echo "sk-or-..." | bash scripts/live-openrouter-check.sh
+  3) from a file:  bash scripts/live-openrouter-check.sh --key-file /path/to/key.txt
+
+If this window closed the instant you started it, you double-clicked the .sh.
+Use scripts/live-openrouter-check.cmd instead: it keeps the window open.
+USAGE
     exit 2
 fi
 
@@ -110,7 +153,7 @@ fi
 echo
 echo "RESULT: OpenRouter reachable; chat + embeddings match the shapes Meminerva parses."
 
-if [ "${1:-}" = "--full" ]; then
+if [ "$FULL" = "1" ]; then
     echo
     echo "== 4/4 end-to-end CLI (this makes many model calls and COSTS MONEY) =="
     echo "   indexing one small project, then summarizing it with the real model..."
