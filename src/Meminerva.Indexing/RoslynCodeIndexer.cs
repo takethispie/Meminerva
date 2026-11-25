@@ -254,9 +254,13 @@ public sealed class RoslynCodeIndexer : ICodeIndexer
         foreach (var node in graph.NodesOfKind(NodeKind.Member).ToList())
         {
             var bodyHash = node.GetMeta("bodyHash") ?? "";
-            var callers = graph.Incoming(node.Id, EdgeKind.Calls).Select(e => e.SourceId).OrderBy(x => x);
-            var callees = graph.Outgoing(node.Id, EdgeKind.Calls).Select(e => e.TargetId).OrderBy(x => x);
-            node.SourceHash = Hashing.Stable($"{bodyHash}|in:{string.Join(",", callers)}|out:{string.Join(",", callees)}");
+            // Fold in both call edges and plain references: a property/field usage change is a
+            // neighborhood change, and stale summaries are worse than regenerated ones.
+            var inRefs = graph.Incoming(node.Id, EdgeKind.Calls).Concat(graph.Incoming(node.Id, EdgeKind.References))
+                .Select(e => e.SourceId).Distinct().OrderBy(x => x);
+            var outRefs = graph.Outgoing(node.Id, EdgeKind.Calls).Concat(graph.Outgoing(node.Id, EdgeKind.References))
+                .Select(e => e.TargetId).Distinct().OrderBy(x => x);
+            node.SourceHash = Hashing.Stable($"{bodyHash}|in:{string.Join(",", inRefs)}|out:{string.Join(",", outRefs)}");
         }
 
         foreach (var type in graph.NodesOfKind(NodeKind.Type).ToList())
@@ -327,6 +331,59 @@ public sealed class RoslynCodeIndexer : ICodeIndexer
         {
             AddCallEdge(node);
             base.VisitImplicitObjectCreationExpression(node);
+        }
+
+        public override void VisitIdentifierName(IdentifierNameSyntax node)
+        {
+            // The Name half of `x.Foo` is handled by VisitMemberAccessExpression.
+            if (node.Parent is MemberAccessExpressionSyntax access && access.Name == node)
+            {
+                base.VisitIdentifierName(node);
+                return;
+            }
+            AddReferenceEdge(node);
+            base.VisitIdentifierName(node);
+        }
+
+        public override void VisitMemberAccessExpression(MemberAccessExpressionSyntax node)
+        {
+            // `x.Foo(...)` is already recorded as a Calls edge by the invocation visitor.
+            if (node.Parent is not InvocationExpressionSyntax) AddReferenceEdge(node);
+            base.VisitMemberAccessExpression(node);
+        }
+
+        /// <summary>
+        /// Records a non-call reference (field/property/event read or write, method group).
+        /// Only indexed targets are recorded, so the graph never fills up with framework members;
+        /// the graph-level dedupe collapses repeated uses into one edge per (source, target).
+        /// </summary>
+        private void AddReferenceEdge(SyntaxNode node)
+        {
+            var enclosing = _model.GetEnclosingSymbol(node.SpanStart);
+            if (enclosing is null) return;
+
+            var target = _model.GetSymbolInfo(node).Symbol;
+            if (target is null) return;
+            if (target is IMethodSymbol { MethodKind: MethodKind.LocalFunction or MethodKind.AnonymousFunction }) return;
+            if (target.Kind is not (SymbolKind.Field or SymbolKind.Property or SymbolKind.Event or SymbolKind.Method)) return;
+            if (SymbolEqualityComparer.Default.Equals(enclosing, target)) return;
+
+            var sourceId = SymbolIdFactory.For(enclosing);
+            var targetId = SymbolIdFactory.For(target);
+            if (string.IsNullOrEmpty(sourceId) || sourceId == targetId) return;
+
+            // Skip symbols outside the indexed set (framework members, parameters, locals).
+            if (_graph.Node(targetId) is null) return;
+
+            var line = node.GetLocation().GetLineSpan().StartLinePosition.Line + 1;
+            _graph.AddEdge(new GraphEdge
+            {
+                SourceId = sourceId,
+                TargetId = targetId,
+                Kind = EdgeKind.References,
+                Provenance = Provenance.Compiler,
+                Evidence = $"line {line}",
+            });
         }
 
         private void AddCallEdge(SyntaxNode node)

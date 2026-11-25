@@ -95,4 +95,31 @@ public class IndexerTests
         var graph = Index();
         Assert.Contains("Coordinates placing customer orders", Node(graph, "OrderService").Documentation);
     }
+
+    [Fact]
+    public void Captures_non_call_references_to_fields_and_properties()
+    {
+        var graph = Index();
+        const string fieldId = "F:Shop.Orders.OrderService._notifier";
+
+        Assert.NotNull(graph.Node(fieldId));
+
+        // Reading/writing a field is not an invocation, so it is a References edge, not Calls.
+        var referencing = graph.Incoming(fieldId, EdgeKind.References).Select(e => e.SourceId).ToList();
+        Assert.Contains("M:Shop.Orders.OrderService.PlaceOrder(System.Decimal)", referencing);
+        Assert.DoesNotContain(graph.Incoming(fieldId, EdgeKind.Calls), e => e.SourceId.Contains("PlaceOrder"));
+    }
+
+    [Fact]
+    public void References_never_dangle_to_unindexed_symbols()
+    {
+        var graph = Index();
+
+        // Usage is restricted to symbols in the index, so the graph stays clean.
+        var dangling = graph.Edges
+            .Where(e => e.Kind == EdgeKind.References && graph.Node(e.TargetId) is null)
+            .ToList();
+        Assert.Empty(dangling);
+    }
+
 }

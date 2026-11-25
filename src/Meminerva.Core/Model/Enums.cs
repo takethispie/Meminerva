@@ -55,6 +55,13 @@ public enum EdgeKind
 
     /// <summary>Domain concept containment / membership.</summary>
     PartOf,
+
+    /// <summary>
+    /// A read/write reference to a field, property, event or method group that is NOT a call.
+    /// C# property reads and field access are not invocations, so without this edge "usage"
+    /// is limited to call sites. Appended last so persisted enum values keep their meaning.
+    /// </summary>
+    References,
 }
 
 /// <summary>Where a fact came from. Keeps compiler truth separable from inference.</summary>

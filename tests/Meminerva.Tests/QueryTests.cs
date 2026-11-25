@@ -56,4 +56,14 @@ public class QueryTests
         var usage = Engine.GetUsage(Find("Notify").Id).Select(n => n.Name).ToList();
         Assert.Contains("PlaceOrder", usage);
     }
+
+    [Fact]
+    public void GetUsage_includes_field_references_not_only_call_sites()
+    {
+        // Before References edges existed this returned nothing for a field.
+        var usage = Engine.GetUsage("F:Shop.Orders.OrderService._notifier").Select(n => n.Name).ToList();
+
+        Assert.Contains("PlaceOrder", usage);
+    }
+
 }

@@ -70,7 +70,8 @@ truth is never confused with inference):
 | Edge | Meaning |
 |---|---|
 | `Contains` | structural nesting (project→namespace→type→member) |
-| `Calls` | resolved invocation / object construction — the core usage edge |
+| `Calls` | resolved invocation / object construction — a call site |
+| `References` | non-call usage: field/property/event reads & writes, method groups |
 | `Inherits`, `Implements`, `Overrides` | type hierarchy |
 | `UsesType`, `ReturnsType`, `HasParameter` | signature & reference structure |
 | `DecoratedWith` | attributes |
@@ -318,8 +319,9 @@ A missing index is reported as an actionable message from the tool, not a server
 
 ## Known limitations (by design, for now)
 
-- Only `Calls` from invocation / object-creation sites are captured; member-access-only
-  references (e.g. property reads) are not yet edges.
+- `Calls` covers invocation and object-creation sites; `References` covers field, property
+  and event reads/writes plus method groups. References are recorded only for symbols that
+  are themselves in the index, so framework members do not show up as usages.
 - Edges to external/framework types point at ids with no node in the graph; queries skip
   them. Creating placeholder nodes for framework types is a deliberate non-goal so far.
 - The domain concept extractor is heuristic, not semantic.

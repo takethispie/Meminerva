@@ -66,7 +66,8 @@ public sealed class MemoryQueryEngine : IMemoryQuery
         Targets(_graph.Outgoing(typeId, EdgeKind.Contains));
 
     public IReadOnlyList<GraphNode> GetUsage(string symbolId) =>
-        Sources(_graph.Incoming(symbolId).Where(e => e.Kind is EdgeKind.Calls or EdgeKind.UsesType or EdgeKind.ReturnsType));
+        Sources(_graph.Incoming(symbolId)
+            .Where(e => e.Kind is EdgeKind.Calls or EdgeKind.UsesType or EdgeKind.ReturnsType or EdgeKind.References));
 
     public IReadOnlyList<GraphNode> GetConcepts(string symbolId) =>
         Targets(_graph.Outgoing(symbolId).Where(e => e.Kind is EdgeKind.ImplementsConcept or EdgeKind.InvokesConcept));
