@@ -45,4 +45,8 @@ namespace Shop.Orders
     }
 }
 """;
+
+    /// <summary>Same program with PlaceOrder's body changed, to exercise summary invalidation.</summary>
+    public static readonly string ModifiedCode =
+        Code.Replace("var charged = Charge(total);", "var charged = Charge(total);\n            Console.WriteLine(charged);");
 }

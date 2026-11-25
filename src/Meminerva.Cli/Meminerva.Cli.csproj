@@ -6,6 +6,7 @@
     <ProjectReference Include="..\Meminerva.Storage\Meminerva.Storage.csproj" />
     <ProjectReference Include="..\Meminerva.Memory\Meminerva.Memory.csproj" />
     <ProjectReference Include="..\Meminerva.Query\Meminerva.Query.csproj" />
+    <ProjectReference Include="..\Meminerva.Providers\Meminerva.Providers.csproj" />
   </ItemGroup>
 
   <PropertyGroup>

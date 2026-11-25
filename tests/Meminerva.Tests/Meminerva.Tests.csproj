@@ -23,6 +23,7 @@
     <ProjectReference Include="..\..\src\Meminerva.Indexing\Meminerva.Indexing.csproj" />
     <ProjectReference Include="..\..\src\Meminerva.Memory\Meminerva.Memory.csproj" />
     <ProjectReference Include="..\..\src\Meminerva.Query\Meminerva.Query.csproj" />
+    <ProjectReference Include="..\..\src\Meminerva.Providers\Meminerva.Providers.csproj" />
   </ItemGroup>
 
 </Project>

@@ -50,11 +50,12 @@ Two retrieval modes, used together:
 |---|---|
 | `Meminerva.Core` | Domain model (nodes/edges/summaries/concepts), abstractions, hashing |
 | `Meminerva.Indexing` | Roslyn extractor: source → `CodeGraph` (structure only) |
-| `Meminerva.Storage` | Persistence: JSON graph store, in-memory store, vector store |
+| `Meminerva.Storage` | Persistence: JSON graph store, SQLite graph store, in-memory store, vector store |
 | `Meminerva.Memory` | Summarization pipeline, domain concepts, embeddings, prompt building |
+| `Meminerva.Providers` | Real providers: OpenAI-compatible `IChatClient` + embeddings (no heavy SDK) |
 | `Meminerva.Query` | `MemoryQueryEngine`: traversal + semantic retrieval + composite query |
 | `Meminerva.Cli` | End-to-end command line: index → summarize → query |
-| `Meminerva.Tests` | xUnit: indexer correctness, query traversal, summarization |
+| `Meminerva.Tests` | xUnit: 29 tests — indexer, query, summarization, providers, store, incremental |
 
 ---
 
@@ -124,8 +125,14 @@ becomes part of the graph. The shipped extractor is a **heuristic** (provenance 
 # 1. Build the structural graph from a solution or project
 dotnet run --project src/Meminerva.Cli -- index Meminerva.sln
 
+# 1b. Re-index incrementally (reuses the graph when nothing changed)
+dotnet run --project src/Meminerva.Cli -- index Meminerva.sln --incremental
+
 # 2. Generate summaries + domain concepts + embeddings
 dotnet run --project src/Meminerva.Cli -- summarize
+
+# 2b. ... with a real model (needs MEMINERVA_API_KEY; falls back if absent)
+dotnet run --project src/Meminerva.Cli -- summarize --llm
 
 # 3. Ask questions
 dotnet run --project src/Meminerva.Cli -- query "how does the pipeline decide what to regenerate"
@@ -133,21 +140,21 @@ dotnet run --project src/Meminerva.Cli -- callers M:Meminerva.Memory.SummaryPipe
 dotnet run --project src/Meminerva.Cli -- concepts
 ```
 
-Artifacts land in `.meminerva/` (`graph.json`, `embeddings.json`). Use `--out <dir>` to
-change that. `summarize --force` regenerates everything ignoring hashes.
+Artifacts land in `.meminerva/` (`graph.json`, `embeddings.json`, `files.json`). Use
+`--out <dir>` to change that. `summarize --force` regenerates everything ignoring hashes.
 
 ### Commands
 
 ```
-meminerva index <path>            Index a .sln/.csproj into the graph
-meminerva summarize [--force]     Summaries + domain concepts + embeddings
-meminerva query "<question>"      Semantic + graph retrieval
-meminerva find <name>             Fuzzy symbol lookup
-meminerva callers <symbolId>      Who calls this
-meminerva callees <symbolId>      What this calls
-meminerva neighborhood <symbolId> Structural context of a symbol
-meminerva concepts                List extracted domain concepts
-meminerva stats                   Graph statistics
+meminerva index <path> [--incremental]  Index a .sln/.csproj into the graph
+meminerva summarize [--force] [--llm]   Summaries + domain concepts + embeddings
+meminerva query "<question>"            Semantic + graph retrieval
+meminerva find <name>                   Fuzzy symbol lookup
+meminerva callers <symbolId>            Who calls this
+meminerva callees <symbolId>            What this calls
+meminerva neighborhood <symbolId>       Structural context of a symbol
+meminerva concepts                      List extracted domain concepts
+meminerva stats                         Graph statistics
 ```
 
 > On .NET 10, `dotnet new sln` emits `.slnx`; `MSBuildWorkspace` needs the classic `.sln`.
@@ -155,33 +162,79 @@ meminerva stats                   Graph statistics
 
 ---
 
-## Wiring a real LLM summarizer
+## Providers: running summaries on a real model
 
 The default `DeterministicSummarizer` needs no API keys — it derives descriptions from
-extracted facts, so the whole pipeline runs (and tests) offline. For production summaries,
-supply any Microsoft.Extensions.AI `IChatClient`:
+extracted facts, so the whole pipeline runs (and tests) offline. To use a real model, point
+Meminerva at any **OpenAI-compatible endpoint** (OpenAI, Azure OpenAI v1, Ollama, LM Studio,
+vLLM, OpenRouter…):
+
+```bash
+export MEMINERVA_BASE_URL=https://api.openai.com/v1     # default
+export MEMINERVA_API_KEY=sk-...                          # required unless MEMINERVA_ALLOW_NO_KEY=1
+export MEMINERVA_CHAT_MODEL=gpt-4o-mini                  # default
+export MEMINERVA_EMBED_MODEL=text-embedding-3-small      # default
+dotnet run --project src/Meminerva.Cli -- summarize --llm
+```
+
+`--llm` swaps in `LlmSummarizer` plus real embeddings; with no credentials it warns and falls
+back to the offline path. `Meminerva.Providers` implements `IChatClient` and the embedding
+provider over plain `HttpClient` — no OpenAI SDK dependency — so it also works against local
+runtimes (`MEMINERVA_ALLOW_NO_KEY=1`, `MEMINERVA_BASE_URL=http://localhost:11434/v1`).
+
+Programmatically:
 
 ```csharp
-IChatClient client = /* your provider: OpenAI, Azure OpenAI, Ollama, ... */;
-var pipeline = new SummaryPipeline(graph, new LlmSummarizer(client, "gpt-4o"));
+IChatClient client = /* any MEAI IChatClient, incl. ProviderFactory.CreateChatClient(...) */;
+var pipeline = new SummaryPipeline(graph, new LlmSummarizer(client, "gpt-4o-mini"));
 await pipeline.RunAsync();
 ```
 
 `PromptBuilder` produces the grounded prompt; `LlmSummarizer` parses citations and the
-`Concept:` line. Nothing else changes — the memory layer stays provider-agnostic.
+`Concept:` line. The LLM path is verified offline in tests with a stub `IChatClient` and a
+fake `HttpMessageHandler`, so no network or key is needed to run CI.
 
-Embeddings work the same way: replace `HashingEmbeddingProvider` with a provider backed by
-MEAI's `IEmbeddingGenerator<string, Embedding<float>>`.
+---
+
+## Incremental indexing
+
+`--incremental` keeps a content-hash manifest (`files.json`) and a previous graph:
+
+- **Nothing changed** → the previous graph is returned untouched; Roslyn is not run at all.
+- **Something changed** → re-index, then carry over summaries whose owner still exists with an
+  identical `SourceHash`. Because the hash folds in the call neighborhood, a change invalidates
+  exactly the affected summaries and nothing else.
+
+```
+Incremental: changedFiles=50 reusedAll=False summariesReused=1373 summariesDropped=102
+Incremental: changedFiles=0  reusedAll=True  summariesReused=0    summariesDropped=0
+```
+
+The first line is a real re-index after adding a project; the second is a genuine fast path.
+
+---
+
+## Storage options
+
+| Store | Use |
+|---|---|
+| `JsonGraphStore` | default; whole graph as one JSON document |
+| `SqliteGraphStore` | real tables (`nodes`, `edges`, `summaries`, `concepts`) with indexes |
+| `InMemoryGraphStore` | tests / one-shot runs |
+
+`SqliteGraphStore` is a drop-in `IGraphStore` for larger graphs and lets a database do the
+querying/joining. Both are exercised by the same round-trip tests.
 
 ---
 
 ## Extending
 
-- **Storage**: `IGraphStore` is pluggable. A Postgres/SQLite store with `nodes`/`edges`
-  tables is the natural next step for large repos; swap `IGraphStore` and the query engine
-  is unchanged. `Microsoft.Extensions.VectorData` slots into `VectorMemoryStore`'s place.
-- **Incremental indexing**: the hashes and stable ids are already in place; re-resolving
-  only changed documents is an optimization on top of `RoslynCodeIndexer`.
+- **Storage**: `IGraphStore` is pluggable (JSON, SQLite, in-memory ship today). A Postgres
+  store with the same `nodes`/`edges` schema is a direct port of `SqliteGraphStore`.
+  `Microsoft.Extensions.VectorData` slots into `VectorMemoryStore`'s place.
+- **Finer-grained incremental indexing**: today the manifest is checked per tree but Roslyn
+  still re-resolves the whole compilation on change; restricting extraction to changed syntax
+  trees is the next optimization (partial-class members spanning files are the hard case).
 - **LLM concept extraction**: feed the Domain summaries' `ConceptName` into
   `DomainConceptExtractor` to replace the name heuristic with real modeling.
 
@@ -194,4 +247,5 @@ MEAI's `IEmbeddingGenerator<string, Embedding<float>>`.
 - Edges to external/framework types point at ids with no node in the graph; queries skip
   them. Creating placeholder nodes for framework types is a deliberate non-goal so far.
 - The domain concept extractor is heuristic, not semantic.
-- Storage is JSON; not yet a database. Fine for tens of thousands of nodes, not millions.
+- Incremental indexing still runs the full Roslyn pass on any change (it saves the expensive
+  summarization, not the extraction).

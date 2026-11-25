@@ -1,6 +1,9 @@
-﻿using Meminerva.Core.Model;
+﻿using Meminerva.Core.Abstractions;
+using Meminerva.Core.Model;
+using Meminerva.Core.Utilities;
 using Meminerva.Indexing;
 using Meminerva.Memory;
+using Meminerva.Providers;
 using Meminerva.Query;
 using Meminerva.Storage;
 
@@ -14,6 +17,8 @@ if (args.Length == 0 || args[0] is "help" or "-h" or "--help")
 var command = args[0];
 var artifactDir = ".meminerva";
 var force = false;
+var incremental = false;
+var useLlm = false;
 var positionals = new List<string>();
 
 for (int i = 1; i < args.Length; i++)
@@ -22,6 +27,8 @@ for (int i = 1; i < args.Length; i++)
     {
         case "--out": artifactDir = args[++i]; break;
         case "--force": force = true; break;
+        case "--incremental": incremental = true; break;
+        case "--llm": useLlm = true; break;
         default:
             if (!args[i].StartsWith("--")) positionals.Add(args[i]);
             break;
@@ -40,9 +47,26 @@ try
         case "index":
         {
             var target = positionals.FirstOrDefault() ?? Directory.GetCurrentDirectory();
+            var manifestPath = Path.Combine(artifactDir, "files.json");
+
+            if (incremental)
+            {
+                Console.WriteLine($"Incremental index of {target} ...");
+                var previous = await store.LoadAsync();
+                var previousManifest = await FileManifest.LoadAsync(manifestPath);
+                var result = await new IncrementalIndexer().IndexAsync(target, previous, previousManifest);
+                await store.SaveAsync(result.Graph);
+                await result.Manifest.SaveAsync(manifestPath);
+                Console.WriteLine($"Incremental: changedFiles={result.ChangedFiles} reusedAll={result.ReusedAll} summariesReused={result.SummariesReused} summariesDropped={result.SummariesDropped}");
+                PrintStats(result.Graph);
+                Console.WriteLine($"Saved graph to {graphPath}");
+                break;
+            }
+
             Console.WriteLine($"Indexing {target} ...");
             var graph = await new RoslynCodeIndexer().IndexAsync(target);
             await store.SaveAsync(graph);
+            await FileManifest.Scan(Path.GetDirectoryName(Path.GetFullPath(target)) ?? ".").SaveAsync(manifestPath);
             PrintStats(graph);
             Console.WriteLine($"Saved graph to {graphPath}");
             break;
@@ -51,16 +75,34 @@ try
         case "summarize":
         {
             var graph = await RequireGraph(store, graphPath);
-            var pipeline = new SummaryPipeline(graph, new DeterministicSummarizer());
+
+            ISummarizer summarizer = new DeterministicSummarizer();
+            IEmbeddingProvider embedder = embeddingProvider;
+
+            if (useLlm)
+            {
+                if (ProviderFactory.TryFromEnvironment(out var chatClient, out var remoteEmbeddings) && chatClient is not null)
+                {
+                    summarizer = new LlmSummarizer(chatClient, "remote");
+                    if (remoteEmbeddings is not null) embedder = remoteEmbeddings;
+                    Console.WriteLine("Using LLM summarizer (OpenAI-compatible endpoint).");
+                }
+                else
+                {
+                    Console.Error.WriteLine("--llm requested but no credentials found (set MEMINERVA_API_KEY; see README). Falling back to deterministic.");
+                }
+            }
+
+            var pipeline = new SummaryPipeline(graph, summarizer);
             var report = await pipeline.RunAsync(new SummaryPipelineOptions { Force = force });
             DomainConceptExtractor.Extract(graph);
             var vectors = new VectorMemoryStore();
-            var embedded = await EmbeddingIndexer.BuildAsync(graph, embeddingProvider, vectors);
+            var embedded = await EmbeddingIndexer.BuildAsync(graph, embedder, vectors);
             await store.SaveAsync(graph);
             await vectors.SaveAsync(vectorPath);
             Console.WriteLine($"Summaries: {report}");
             Console.WriteLine($"Domain concepts: {graph.Concepts.Count}");
-            Console.WriteLine($"Embedded {embedded} summaries.");
+            Console.WriteLine($"Embedded {embedded} summaries ({embedder.Name}).");
             foreach (var err in report.Errors.Take(5)) Console.WriteLine($"  ! {err}");
             break;
         }
@@ -184,16 +226,19 @@ static void PrintHelp()
     Console.WriteLine("""
 meminerva - a code knowledge-graph memory layer for C#
 
-  meminerva index <path>            Index a .sln/.csproj (or dir) into the graph
-  meminerva summarize [--force]     Generate summaries + domain concepts + embeddings
-  meminerva query "<question>"      Semantic + graph retrieval
-  meminerva find <name>             Fuzzy symbol lookup
-  meminerva callers <symbolId>      Who calls this
-  meminerva callees <symbolId>      What this calls
-  meminerva neighborhood <symbolId> Structural context of a symbol
-  meminerva concepts                List extracted domain concepts
-  meminerva stats                   Graph statistics
+  meminerva index <path>              Index a .sln/.csproj (or dir) into the graph
+  meminerva index <path> --incremental  Reuse the previous graph when nothing changed
+  meminerva summarize [--force] [--llm] Generate summaries + concepts + embeddings
+  meminerva query "<question>"        Semantic + graph retrieval
+  meminerva find <name>               Fuzzy symbol lookup
+  meminerva callers <symbolId>        Who calls this
+  meminerva callees <symbolId>        What this calls
+  meminerva neighborhood <symbolId>   Structural context of a symbol
+  meminerva concepts                  List extracted domain concepts
+  meminerva stats                     Graph statistics
 
   --out <dir>   Artifact directory (default: .meminerva)
+  --llm         Use the OpenAI-compatible endpoint from the environment
+                (MEMINERVA_API_KEY / MEMINERVA_BASE_URL / MEMINERVA_CHAT_MODEL).
 """);
 }
