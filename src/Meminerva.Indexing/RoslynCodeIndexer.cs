@@ -1,0 +1,357 @@
+using System.Runtime.CompilerServices;
+using System.Text.RegularExpressions;
+using Meminerva.Core.Abstractions;
+using Meminerva.Core.Model;
+using Meminerva.Core.Utilities;
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
+using Microsoft.CodeAnalysis.CSharp.Syntax;
+using Microsoft.CodeAnalysis.MSBuild;
+
+namespace Meminerva.Indexing;
+
+/// <summary>
+/// Builds a <see cref="CodeGraph"/> from C# using Roslyn. Structure is compiler-exact;
+/// nothing here is inferred by an LLM.
+/// </summary>
+public sealed class RoslynCodeIndexer : ICodeIndexer
+{
+    private static readonly Regex XmlTag = new(@"<[^>]+>", RegexOptions.Compiled);
+    private static readonly Regex Whitespace = new(@"\s+", RegexOptions.Compiled);
+
+    /// <summary>Index a .sln or .csproj on disk (uses MSBuild).</summary>
+    public async Task<CodeGraph> IndexAsync(string solutionOrProjectPath, IndexingOptions? options = null, CancellationToken ct = default)
+    {
+        MSBuildBootstrap.EnsureRegistered();
+        return await IndexWithMSBuildAsync(solutionOrProjectPath, options ?? new IndexingOptions(), ct).ConfigureAwait(false);
+    }
+
+    // Kept separate + NoInlining so MSBuild types are not touched before registration.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static async Task<CodeGraph> IndexWithMSBuildAsync(string path, IndexingOptions options, CancellationToken ct)
+    {
+        var graph = new CodeGraph { Root = Path.GetFullPath(path) };
+        using var workspace = MSBuildWorkspace.Create();
+
+        string ext = Path.GetExtension(path).ToLowerInvariant();
+        Solution solution;
+        if (ext == ".sln" || ext == ".slnx")
+        {
+            solution = await workspace.OpenSolutionAsync(path, cancellationToken: ct).ConfigureAwait(false);
+        }
+        else
+        {
+            var project = await workspace.OpenProjectAsync(path, cancellationToken: ct).ConfigureAwait(false);
+            solution = project.Solution;
+        }
+
+        foreach (var project in solution.Projects)
+        {
+            ct.ThrowIfCancellationRequested();
+            var compilation = await project.GetCompilationAsync(ct).ConfigureAwait(false);
+            if (compilation is null) continue;
+            IndexCompilationCore(graph, compilation, project.Name, options);
+        }
+
+        graph.RebuildIndexes();
+        return graph;
+    }
+
+    /// <summary>
+    /// Index an in-memory compilation. This is the shared engine and the seam tests use
+    /// (no MSBuild, fast and deterministic).
+    /// </summary>
+    public CodeGraph IndexCompilation(Compilation compilation, string rootName = "compilation", IndexingOptions? options = null)
+    {
+        var graph = new CodeGraph { Root = rootName };
+        IndexCompilationCore(graph, compilation, rootName, options ?? new IndexingOptions());
+        graph.RebuildIndexes();
+        return graph;
+    }
+
+    private static void IndexCompilationCore(CodeGraph graph, Compilation compilation, string projectName, IndexingOptions options)
+    {
+        var assemblyId = SymbolIds.Assembly(projectName);
+        var projectId = SymbolIds.Project(projectName);
+        graph.AddNode(new GraphNode { Id = assemblyId, Kind = NodeKind.Assembly, Name = projectName, FullName = compilation.AssemblyName ?? projectName });
+        graph.AddNode(new GraphNode { Id = projectId, Kind = NodeKind.Project, Name = projectName, FullName = compilation.AssemblyName ?? projectName, AssemblyName = compilation.AssemblyName });
+        graph.AddEdge(new GraphEdge { SourceId = assemblyId, TargetId = projectId, Kind = EdgeKind.Contains });
+
+        var global = compilation.Assembly.GlobalNamespace;
+        foreach (var ns in global.GetNamespaceMembers())
+            VisitNamespace(graph, ns, projectId, options);
+        foreach (var type in global.GetTypeMembers())
+            VisitType(graph, type, projectId, options);
+
+        // Reference pass: resolve call sites with the semantic model.
+        foreach (var tree in compilation.SyntaxTrees)
+        {
+            var model = compilation.GetSemanticModel(tree);
+            var walker = new ReferenceWalker(graph, model);
+            walker.Visit(tree.GetRoot());
+        }
+
+        FinalizeHashes(graph);
+    }
+
+    private static void VisitNamespace(CodeGraph graph, INamespaceSymbol ns, string parentId, IndexingOptions options)
+    {
+        if (ns.IsGlobalNamespace) return;
+        var id = SymbolIds.Namespace(ns.ToDisplayString());
+        graph.AddNode(new GraphNode { Id = id, Kind = NodeKind.Namespace, Name = ns.Name, FullName = ns.ToDisplayString() });
+        graph.AddEdge(new GraphEdge { SourceId = parentId, TargetId = id, Kind = EdgeKind.Contains });
+
+        foreach (var nested in ns.GetNamespaceMembers())
+            VisitNamespace(graph, nested, id, options);
+        foreach (var type in ns.GetTypeMembers())
+            VisitType(graph, type, id, options);
+    }
+
+    private static void VisitType(CodeGraph graph, INamedTypeSymbol type, string parentId, IndexingOptions options)
+    {
+        if (type.IsImplicitlyDeclared) return;
+
+        var id = SymbolIdFactory.For(type);
+        var node = new GraphNode
+        {
+            Id = id,
+            Kind = NodeKind.Type,
+            Name = type.Name,
+            FullName = type.ToDisplayString(SymbolDisplayFormat.CSharpErrorMessageFormat),
+            Namespace = type.ContainingNamespace?.IsGlobalNamespace == true ? null : type.ContainingNamespace?.ToDisplayString(),
+            AssemblyName = type.ContainingAssembly?.Name,
+            SourceFile = FirstFile(type),
+            Line = FirstLine(type),
+            Documentation = TrimmedDoc(type.GetDocumentationCommentXml()),
+        };
+        node.Metadata["typeKind"] = type.TypeKind.ToString();
+        node.Metadata["isAbstract"] = type.IsAbstract.ToString();
+        node.Metadata["isStatic"] = type.IsStatic.ToString();
+        node.Metadata["isSealed"] = type.IsSealed.ToString();
+        node.Metadata["arity"] = type.Arity.ToString();
+
+        graph.AddNode(node);
+        graph.AddEdge(new GraphEdge { SourceId = parentId, TargetId = id, Kind = EdgeKind.Contains });
+
+        if (type.BaseType is { SpecialType: not SpecialType.System_Object } baseType && !baseType.IsImplicitlyDeclared)
+            graph.AddEdge(new GraphEdge { SourceId = id, TargetId = SymbolIdFactory.For(baseType), Kind = EdgeKind.Inherits });
+
+        foreach (var iface in type.Interfaces)
+            graph.AddEdge(new GraphEdge { SourceId = id, TargetId = SymbolIdFactory.For(iface), Kind = EdgeKind.Implements });
+
+        foreach (var attr in type.GetAttributes())
+            AddAttributeEdge(graph, id, attr);
+
+        foreach (var member in type.GetMembers())
+            VisitMember(graph, member, id, options);
+
+        foreach (var nested in type.GetTypeMembers())
+            VisitType(graph, nested, id, options);
+    }
+
+    private static void VisitMember(CodeGraph graph, ISymbol member, string typeId, IndexingOptions options)
+    {
+        if (member.IsImplicitlyDeclared) return;
+        if (member is INamedTypeSymbol) return;
+        if (member is IMethodSymbol
+            {
+                MethodKind: MethodKind.PropertyGet or MethodKind.PropertySet
+                    or MethodKind.EventAdd or MethodKind.EventRemove or MethodKind.DelegateInvoke
+            }) return;
+        if (member.Kind is not (SymbolKind.Method or SymbolKind.Property or SymbolKind.Field or SymbolKind.Event)) return;
+        if (!options.IncludePrivateMembers && member.DeclaredAccessibility == Accessibility.Private) return;
+        if (member.Name.StartsWith("<")) return; // compiler-generated backing members
+
+        var id = SymbolIdFactory.For(member);
+        var node = new GraphNode
+        {
+            Id = id,
+            Kind = NodeKind.Member,
+            Name = member.Name,
+            FullName = member.ToDisplayString(SymbolDisplayFormat.CSharpErrorMessageFormat),
+            Signature = Signature(member),
+            Namespace = member.ContainingNamespace?.IsGlobalNamespace == true ? null : member.ContainingNamespace?.ToDisplayString(),
+            AssemblyName = member.ContainingAssembly?.Name,
+            DeclaringTypeId = typeId,
+            SourceFile = FirstFile(member),
+            Line = FirstLine(member),
+            Documentation = TrimmedDoc(member.GetDocumentationCommentXml()),
+        };
+        node.Metadata["memberKind"] = member.Kind.ToString();
+        node.Metadata["accessibility"] = member.DeclaredAccessibility.ToString();
+        if (member is IMethodSymbol m)
+        {
+            node.Metadata["isStatic"] = m.IsStatic.ToString();
+            node.Metadata["isAsync"] = m.IsAsync.ToString();
+            node.Metadata["isAbstract"] = m.IsAbstract.ToString();
+            node.Metadata["isVirtual"] = m.IsVirtual.ToString();
+            node.Metadata["isOverride"] = m.IsOverride.ToString();
+            node.Metadata["returnsVoid"] = m.ReturnsVoid.ToString();
+        }
+
+        var excerpt = SourceExcerpt(member);
+        node.Metadata["bodyHash"] = Hashing.Stable(SourceNormalizer.Normalize(excerpt));
+        node.Metadata["excerpt"] = SourceNormalizer.Truncate(excerpt, options.ExcerptLength);
+
+        graph.AddNode(node);
+        graph.AddEdge(new GraphEdge { SourceId = typeId, TargetId = id, Kind = EdgeKind.Contains });
+
+        switch (member)
+        {
+            case IMethodSymbol method:
+                if (method.ReturnType.SpecialType != SpecialType.System_Void)
+                    graph.AddEdge(new GraphEdge { SourceId = id, TargetId = SymbolIdFactory.For(method.ReturnType), Kind = EdgeKind.ReturnsType });
+                foreach (var p in method.Parameters)
+                {
+                    var pid = SymbolIds.Parameter(id, p.Name, p.Ordinal);
+                    graph.AddNode(new GraphNode
+                    {
+                        Id = pid,
+                        Kind = NodeKind.Parameter,
+                        Name = p.Name,
+                        FullName = $"{method.Name}({p.Type.ToDisplayString()})",
+                        Signature = p.Type.ToDisplayString(),
+                        DeclaringTypeId = typeId,
+                    });
+                    graph.AddEdge(new GraphEdge { SourceId = id, TargetId = pid, Kind = EdgeKind.HasParameter });
+                    graph.AddEdge(new GraphEdge { SourceId = id, TargetId = SymbolIdFactory.For(p.Type), Kind = EdgeKind.UsesType });
+                }
+                if (method.OverriddenMethod is not null)
+                    graph.AddEdge(new GraphEdge { SourceId = id, TargetId = SymbolIdFactory.For(method.OverriddenMethod), Kind = EdgeKind.Overrides });
+                break;
+            case IFieldSymbol field:
+                graph.AddEdge(new GraphEdge { SourceId = id, TargetId = SymbolIdFactory.For(field.Type), Kind = EdgeKind.UsesType });
+                break;
+            case IPropertySymbol prop:
+                graph.AddEdge(new GraphEdge { SourceId = id, TargetId = SymbolIdFactory.For(prop.Type), Kind = EdgeKind.UsesType });
+                break;
+            case IEventSymbol ev:
+                graph.AddEdge(new GraphEdge { SourceId = id, TargetId = SymbolIdFactory.For(ev.Type), Kind = EdgeKind.UsesType });
+                break;
+        }
+
+        foreach (var attr in member.GetAttributes())
+            AddAttributeEdge(graph, id, attr);
+    }
+
+    private static void AddAttributeEdge(CodeGraph graph, string sourceId, AttributeData attr)
+    {
+        if (attr.AttributeClass is null) return;
+        graph.AddEdge(new GraphEdge
+        {
+            SourceId = sourceId,
+            TargetId = SymbolIdFactory.For(attr.AttributeClass),
+            Kind = EdgeKind.DecoratedWith,
+        });
+    }
+
+    /// <summary>
+    /// Recompute content hashes after the graph is fully built, folding in the call
+    /// neighborhood so that a change to a caller/callee invalidates the summary too.
+    /// </summary>
+    private static void FinalizeHashes(CodeGraph graph)
+    {
+        foreach (var node in graph.NodesOfKind(NodeKind.Member).ToList())
+        {
+            var bodyHash = node.GetMeta("bodyHash") ?? "";
+            var callers = graph.Incoming(node.Id, EdgeKind.Calls).Select(e => e.SourceId).OrderBy(x => x);
+            var callees = graph.Outgoing(node.Id, EdgeKind.Calls).Select(e => e.TargetId).OrderBy(x => x);
+            node.SourceHash = Hashing.Stable($"{bodyHash}|in:{string.Join(",", callers)}|out:{string.Join(",", callees)}");
+        }
+
+        foreach (var type in graph.NodesOfKind(NodeKind.Type).ToList())
+        {
+            var memberHashes = graph.Outgoing(type.Id, EdgeKind.Contains)
+                .Select(e => graph.Node(e.TargetId))
+                .Where(n => n is { Kind: NodeKind.Member })
+                .Select(n => n!.SourceHash)
+                .OrderBy(x => x);
+            type.SourceHash = Hashing.Stable("type|" + string.Join(",", memberHashes));
+        }
+    }
+
+    private static string? FirstFile(ISymbol symbol) =>
+        symbol.Locations.Where(l => l.IsInSource).Select(l => l.SourceTree?.FilePath).FirstOrDefault();
+
+    private static int FirstLine(ISymbol symbol)
+    {
+        var loc = symbol.Locations.FirstOrDefault(l => l.IsInSource);
+        return loc is null ? 0 : loc.GetLineSpan().StartLinePosition.Line + 1;
+    }
+
+    private static string SourceExcerpt(ISymbol symbol) =>
+        symbol.DeclaringSyntaxReferences.FirstOrDefault()?.GetSyntax().ToString() ?? "";
+
+    private static string? Signature(ISymbol symbol) => symbol switch
+    {
+        IMethodSymbol m => m.ToDisplayString(SymbolDisplayFormat.CSharpErrorMessageFormat),
+        IPropertySymbol p => p.ToDisplayString(SymbolDisplayFormat.CSharpErrorMessageFormat),
+        IFieldSymbol f => f.ToDisplayString(SymbolDisplayFormat.CSharpErrorMessageFormat),
+        IEventSymbol e => e.ToDisplayString(SymbolDisplayFormat.CSharpErrorMessageFormat),
+        _ => symbol.ToDisplayString(),
+    };
+
+    private static string? TrimmedDoc(string? xml)
+    {
+        if (string.IsNullOrWhiteSpace(xml)) return null;
+        var stripped = XmlTag.Replace(xml, " ");
+        stripped = Whitespace.Replace(stripped, " ").Trim();
+        return string.IsNullOrWhiteSpace(stripped) ? null : stripped;
+    }
+
+    /// <summary>Resolves call/construction sites into Calls edges via the semantic model.</summary>
+    private sealed class ReferenceWalker : CSharpSyntaxWalker
+    {
+        private readonly CodeGraph _graph;
+        private readonly SemanticModel _model;
+
+        public ReferenceWalker(CodeGraph graph, SemanticModel model)
+        {
+            _graph = graph;
+            _model = model;
+        }
+
+        public override void VisitInvocationExpression(InvocationExpressionSyntax node)
+        {
+            AddCallEdge(node);
+            base.VisitInvocationExpression(node);
+        }
+
+        public override void VisitObjectCreationExpression(ObjectCreationExpressionSyntax node)
+        {
+            AddCallEdge(node);
+            base.VisitObjectCreationExpression(node);
+        }
+
+        public override void VisitImplicitObjectCreationExpression(ImplicitObjectCreationExpressionSyntax node)
+        {
+            AddCallEdge(node);
+            base.VisitImplicitObjectCreationExpression(node);
+        }
+
+        private void AddCallEdge(SyntaxNode node)
+        {
+            var enclosing = _model.GetEnclosingSymbol(node.SpanStart);
+            if (enclosing is null) return;
+
+            var info = _model.GetSymbolInfo(node);
+            var target = info.Symbol ?? info.CandidateSymbols.FirstOrDefault();
+            if (target is null) return;
+            if (target is IMethodSymbol { MethodKind: MethodKind.LocalFunction or MethodKind.AnonymousFunction }) return;
+
+            var sourceId = SymbolIdFactory.For(enclosing);
+            var targetId = SymbolIdFactory.For(target);
+            if (string.IsNullOrEmpty(sourceId) || sourceId == targetId) return;
+
+            var line = node.GetLocation().GetLineSpan().StartLinePosition.Line + 1;
+            _graph.AddEdge(new GraphEdge
+            {
+                SourceId = sourceId,
+                TargetId = targetId,
+                Kind = EdgeKind.Calls,
+                Provenance = Provenance.Compiler,
+                Evidence = $"line {line}",
+            });
+        }
+    }
+}

@@ -1,0 +1,199 @@
+﻿using Meminerva.Core.Model;
+using Meminerva.Indexing;
+using Meminerva.Memory;
+using Meminerva.Query;
+using Meminerva.Storage;
+
+// ---- argument parsing -------------------------------------------------------
+if (args.Length == 0 || args[0] is "help" or "-h" or "--help")
+{
+    PrintHelp();
+    return 0;
+}
+
+var command = args[0];
+var artifactDir = ".meminerva";
+var force = false;
+var positionals = new List<string>();
+
+for (int i = 1; i < args.Length; i++)
+{
+    switch (args[i])
+    {
+        case "--out": artifactDir = args[++i]; break;
+        case "--force": force = true; break;
+        default:
+            if (!args[i].StartsWith("--")) positionals.Add(args[i]);
+            break;
+    }
+}
+
+var graphPath = Path.Combine(artifactDir, "graph.json");
+var vectorPath = Path.Combine(artifactDir, "embeddings.json");
+var store = new JsonGraphStore(graphPath);
+var embeddingProvider = new HashingEmbeddingProvider();
+
+try
+{
+    switch (command)
+    {
+        case "index":
+        {
+            var target = positionals.FirstOrDefault() ?? Directory.GetCurrentDirectory();
+            Console.WriteLine($"Indexing {target} ...");
+            var graph = await new RoslynCodeIndexer().IndexAsync(target);
+            await store.SaveAsync(graph);
+            PrintStats(graph);
+            Console.WriteLine($"Saved graph to {graphPath}");
+            break;
+        }
+
+        case "summarize":
+        {
+            var graph = await RequireGraph(store, graphPath);
+            var pipeline = new SummaryPipeline(graph, new DeterministicSummarizer());
+            var report = await pipeline.RunAsync(new SummaryPipelineOptions { Force = force });
+            DomainConceptExtractor.Extract(graph);
+            var vectors = new VectorMemoryStore();
+            var embedded = await EmbeddingIndexer.BuildAsync(graph, embeddingProvider, vectors);
+            await store.SaveAsync(graph);
+            await vectors.SaveAsync(vectorPath);
+            Console.WriteLine($"Summaries: {report}");
+            Console.WriteLine($"Domain concepts: {graph.Concepts.Count}");
+            Console.WriteLine($"Embedded {embedded} summaries.");
+            foreach (var err in report.Errors.Take(5)) Console.WriteLine($"  ! {err}");
+            break;
+        }
+
+        case "query":
+        {
+            var question = string.Join(' ', positionals);
+            if (string.IsNullOrWhiteSpace(question)) { Console.Error.WriteLine("usage: meminerva query \"<question>\""); return 2; }
+            var graph = await RequireGraph(store, graphPath);
+            var vectors = new VectorMemoryStore();
+            await vectors.LoadAsync(vectorPath);
+            var engine = new MemoryQueryEngine(graph, vectors, embeddingProvider);
+            var result = await engine.QueryAsync(question);
+
+            Console.WriteLine($"Question: {question}");
+            Console.WriteLine();
+            Console.WriteLine("Top summaries:");
+            foreach (var s in result.Summaries.Take(8))
+                Console.WriteLine($"  ({s.Score:F2}) [{s.Summary.Layer}] {Truncate(s.Summary.Text, 160)}");
+            Console.WriteLine();
+            Console.WriteLine("Seeds:");
+            foreach (var seed in result.Seeds)
+                Console.WriteLine($"  ({seed.Score:F2}) {seed.Node.Kind} {seed.Node.FullName}");
+            Console.WriteLine();
+            Console.WriteLine($"Neighborhood: {result.Neighborhood.Count} node(s), {result.Edges.Count} edge(s)");
+            break;
+        }
+
+        case "find":
+        {
+            var name = positionals.FirstOrDefault() ?? "";
+            var graph = await RequireGraph(store, graphPath);
+            var engine = new MemoryQueryEngine(graph);
+            foreach (var hit in engine.FindSymbol(name))
+                Console.WriteLine($"  ({hit.Score:F2}) {hit.Node.Kind} {hit.Node.FullName}  {hit.Node.Id}");
+            break;
+        }
+
+        case "callers" or "callees":
+        {
+            var id = positionals.FirstOrDefault() ?? "";
+            var graph = await RequireGraph(store, graphPath);
+            var engine = new MemoryQueryEngine(graph);
+            var nodes = command == "callers" ? engine.GetCallers(id) : engine.GetCallees(id);
+            Console.WriteLine($"{command} of {id}: {nodes.Count}");
+            foreach (var n in nodes.Take(40)) Console.WriteLine($"  {n.Kind} {n.FullName}");
+            break;
+        }
+
+        case "neighborhood":
+        {
+            var id = positionals.FirstOrDefault() ?? "";
+            var graph = await RequireGraph(store, graphPath);
+            var ctx = new NeighborhoodBuilder(graph).Build(id);
+            Console.WriteLine($"Target: {ctx.Target.FullName}");
+            Console.WriteLine($"Declaring type: {ctx.DeclaringType?.Name ?? "-"}");
+            Console.WriteLine($"Callers: {string.Join(", ", ctx.Callers.Select(c => c.Name))}");
+            Console.WriteLine($"Callees: {string.Join(", ", ctx.Callees.Select(c => c.Name))}");
+            Console.WriteLine($"Namespace peers: {string.Join(", ", ctx.NamespacePeers.Select(n => n.Name))}");
+            break;
+        }
+
+        case "concepts":
+        {
+            var graph = await RequireGraph(store, graphPath);
+            DomainConceptExtractor.Extract(graph);
+            foreach (var concept in graph.Concepts.Values.OrderBy(c => c.Name))
+                Console.WriteLine($"  {concept.Name}: {concept.Definition}");
+            break;
+        }
+
+        case "stats":
+        {
+            var graph = await RequireGraph(store, graphPath);
+            PrintStats(graph);
+            break;
+        }
+
+        default:
+            Console.Error.WriteLine($"unknown command: {command}");
+            PrintHelp();
+            return 2;
+    }
+}
+catch (Exception ex)
+{
+    Console.Error.WriteLine($"error: {ex.Message}");
+    return 1;
+}
+
+return 0;
+
+// ---- helpers ----------------------------------------------------------------
+static async Task<CodeGraph> RequireGraph(JsonGraphStore store, string graphPath)
+{
+    var graph = await store.LoadAsync();
+    if (graph is null)
+    {
+        Console.Error.WriteLine($"No graph found at {graphPath}. Run: meminerva index <path>");
+        Environment.Exit(3);
+    }
+    return graph!;
+}
+
+static void PrintStats(CodeGraph graph)
+{
+    static int Count(CodeGraph g, NodeKind k) => g.Nodes.Values.Count(n => n.Kind == k);
+    Console.WriteLine($"Nodes: {graph.Nodes.Count} (types={Count(graph, NodeKind.Type)}, members={Count(graph, NodeKind.Member)}, namespaces={Count(graph, NodeKind.Namespace)}, parameters={Count(graph, NodeKind.Parameter)}, concepts={Count(graph, NodeKind.DomainConcept)})");
+    Console.WriteLine($"Edges: {graph.Edges.Count}");
+    foreach (var group in graph.Edges.GroupBy(e => e.Kind).OrderByDescending(g => g.Count()))
+        Console.WriteLine($"  {group.Key,-16} {group.Count()}");
+    Console.WriteLine($"Summaries: {graph.Summaries.Count}");
+    Console.WriteLine($"Domain concepts: {graph.Concepts.Count}");
+}
+
+static string Truncate(string text, int max) =>
+    string.IsNullOrEmpty(text) ? "" : text.Length <= max ? text : text[..max] + "...";
+
+static void PrintHelp()
+{
+    Console.WriteLine("""
+meminerva - a code knowledge-graph memory layer for C#
+
+  meminerva index <path>            Index a .sln/.csproj (or dir) into the graph
+  meminerva summarize [--force]     Generate summaries + domain concepts + embeddings
+  meminerva query "<question>"      Semantic + graph retrieval
+  meminerva find <name>             Fuzzy symbol lookup
+  meminerva callers <symbolId>      Who calls this
+  meminerva callees <symbolId>      What this calls
+  meminerva neighborhood <symbolId> Structural context of a symbol
+  meminerva concepts                List extracted domain concepts
+  meminerva stats                   Graph statistics
+
+  --out <dir>   Artifact directory (default: .meminerva)
+""");
+}

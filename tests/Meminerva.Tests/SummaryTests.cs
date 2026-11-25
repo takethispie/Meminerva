@@ -1,0 +1,102 @@
+using Meminerva.Core.Model;
+using Meminerva.Indexing;
+using Meminerva.Memory;
+using Meminerva.Query;
+using Meminerva.Storage;
+using Meminerva.Tests.Fixtures;
+
+namespace Meminerva.Tests;
+
+public class SummaryTests
+{
+    private static CodeGraph Indexed() =>
+        new RoslynCodeIndexer().IndexCompilation(TestCompilation.Create(), "SampleShop");
+
+    private static GraphNode Find(CodeGraph g, string name) => g.Nodes.Values.First(n => n.Name == name);
+
+    [Fact]
+    public async Task Generates_summaries_for_all_layers()
+    {
+        var graph = Indexed();
+        var pipeline = new SummaryPipeline(graph, new DeterministicSummarizer());
+
+        var report = await pipeline.RunAsync();
+
+        var placeOrder = Find(graph, "PlaceOrder");
+        foreach (var layer in new[] { SummaryLayer.Technical, SummaryLayer.Implementation, SummaryLayer.Domain, SummaryLayer.Role })
+        {
+            Assert.True(graph.Summaries.ContainsKey($"{placeOrder.Id}::{layer}"), $"missing {layer}");
+            Assert.False(string.IsNullOrWhiteSpace(graph.Summaries[$"{placeOrder.Id}::{layer}"].Text));
+        }
+        Assert.True(report.Generated > 0);
+    }
+
+    [Fact]
+    public async Task Second_run_skips_unchanged_symbols()
+    {
+        var graph = Indexed();
+        var pipeline = new SummaryPipeline(graph, new DeterministicSummarizer());
+
+        var first = await pipeline.RunAsync();
+        var second = await pipeline.RunAsync();
+
+        Assert.True(first.Generated > 0);
+        Assert.Equal(0, second.Generated);
+        Assert.True(second.Skipped > 0);
+    }
+
+    [Fact]
+    public async Task Rollups_are_generated_for_types()
+    {
+        var graph = Indexed();
+        await new SummaryPipeline(graph, new DeterministicSummarizer()).RunAsync();
+
+        var orderService = Find(graph, "OrderService");
+        Assert.True(graph.Summaries.ContainsKey($"{orderService.Id}::{SummaryLayer.Rollup}"));
+    }
+
+    [Fact]
+    public void Extracts_domain_concepts_from_type_names()
+    {
+        var graph = Indexed();
+        DomainConceptExtractor.Extract(graph);
+
+        Assert.Contains("C:order", graph.Concepts.Keys);
+        Assert.Contains("C:emailnotifier", graph.Concepts.Keys);
+    }
+
+    [Fact]
+    public async Task Semantic_search_finds_relevant_summary()
+    {
+        var graph = Indexed();
+        await new SummaryPipeline(graph, new DeterministicSummarizer()).RunAsync();
+        DomainConceptExtractor.Extract(graph);
+
+        var provider = new HashingEmbeddingProvider();
+        var vectors = new VectorMemoryStore();
+        var count = await EmbeddingIndexer.BuildAsync(graph, provider, vectors);
+        Assert.True(count > 0);
+
+        var engine = new MemoryQueryEngine(graph, vectors, provider);
+        var hits = await engine.SearchSummariesAsync("charge payment order");
+
+        Assert.NotEmpty(hits);
+    }
+
+    [Fact]
+    public async Task Composite_query_returns_seeds_and_neighborhood()
+    {
+        var graph = Indexed();
+        await new SummaryPipeline(graph, new DeterministicSummarizer()).RunAsync();
+
+        var provider = new HashingEmbeddingProvider();
+        var vectors = new VectorMemoryStore();
+        await EmbeddingIndexer.BuildAsync(graph, provider, vectors);
+
+        var engine = new MemoryQueryEngine(graph, vectors, provider);
+        var result = await engine.QueryAsync("what does placing an order do?");
+
+        Assert.NotEmpty(result.Summaries);
+        Assert.NotEmpty(result.Seeds);
+    }
+}

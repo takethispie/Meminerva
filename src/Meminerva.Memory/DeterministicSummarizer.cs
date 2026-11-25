@@ -1,0 +1,99 @@
+using System.Text;
+using Meminerva.Core.Abstractions;
+using Meminerva.Core.Model;
+
+namespace Meminerva.Memory;
+
+/// <summary>
+/// A no-dependency summarizer that derives descriptions from the extracted graph facts.
+/// It is deliberately honest: low confidence, deterministic, and always available so the
+/// whole pipeline runs with no API keys. Replace with <see cref="LlmSummarizer"/> in prod.
+/// </summary>
+public sealed class DeterministicSummarizer : ISummarizer
+{
+    public string Name => "deterministic";
+
+    public Task<SummaryResult> SummarizeAsync(SummaryRequest request, CancellationToken ct = default)
+    {
+        var ctx = request.Context;
+        var sb = new StringBuilder();
+        switch (request.Layer)
+        {
+            case SummaryLayer.Technical: BuildTechnical(sb, ctx); break;
+            case SummaryLayer.Implementation: BuildImplementation(sb, ctx); break;
+            case SummaryLayer.Domain: BuildDomain(sb, ctx); break;
+            case SummaryLayer.Role: BuildRole(sb, ctx); break;
+        }
+
+        var cited = new List<string>();
+        if (ctx.DeclaringType is not null) cited.Add(ctx.DeclaringType.Id);
+        cited.AddRange(ctx.Callees.Take(10).Select(c => c.Id));
+        cited.AddRange(ctx.Callers.Take(10).Select(c => c.Id));
+
+        return Task.FromResult(new SummaryResult
+        {
+            Text = sb.ToString().Trim(),
+            Confidence = 0.4,
+            CitedSymbols = cited,
+            ConceptName = request.Layer == SummaryLayer.Domain ? DomainConceptExtractor.InferConceptName(ctx) : null,
+        });
+    }
+
+    private static void BuildTechnical(StringBuilder sb, NeighborhoodContext ctx)
+    {
+        var t = ctx.Target;
+        sb.Append($"Signature: {t.Signature ?? t.FullName}.");
+        if (t.GetMeta("isAsync") == "True") sb.Append(" Asynchronous.");
+        if (t.GetMeta("isStatic") == "True") sb.Append(" Static.");
+        if (t.GetMeta("isAbstract") == "True") sb.Append(" Abstract.");
+        if (t.GetMeta("returnsVoid") == "True") sb.Append(" Returns nothing.");
+        if (!string.IsNullOrWhiteSpace(t.Documentation)) sb.Append($" Documented: {t.Documentation}");
+    }
+
+    private static void BuildImplementation(StringBuilder sb, NeighborhoodContext ctx)
+    {
+        var callees = ctx.Callees.Select(c => c.Name).Distinct().ToList();
+        sb.Append(callees.Count == 0
+            ? "Performs no calls to indexed code (leaf or pure data member)."
+            : $"Calls: {string.Join(", ", callees.Take(12))}.");
+        var types = ctx.Callees
+            .Where(c => c.DeclaringTypeId is not null)
+            .Select(c => c.DeclaringTypeId!)
+            .Distinct().Count();
+        if (types > 0) sb.Append($" Interacts with {types} type(s).");
+    }
+
+    private static void BuildDomain(StringBuilder sb, NeighborhoodContext ctx)
+    {
+        var t = ctx.Target;
+        if (!string.IsNullOrWhiteSpace(t.Documentation)) sb.Append(t.Documentation!.TrimEnd('.') + ". ");
+        var owner = ctx.DeclaringType?.Name ?? t.Name;
+        var ns = t.Namespace ?? "(global)";
+        sb.Append($"Part of {ns}; declared on {owner}.");
+
+        var concept = DomainConceptExtractor.InferConceptName(ctx);
+        sb.Append($" Domain concept: {concept}.");
+
+        var callers = ctx.Callers.Select(c => c.Name).Distinct().Take(6).ToList();
+        if (callers.Count > 0) sb.Append($" Reached from: {string.Join(", ", callers)}.");
+
+        if (ctx.BaseTypes.Count > 0)
+            sb.Append($" Related types: {string.Join(", ", ctx.BaseTypes.Select(b => b.Name).Take(6))}.");
+    }
+
+    private static void BuildRole(StringBuilder sb, NeighborhoodContext ctx)
+    {
+        var name = ctx.Target.Name;
+        var roles = new List<string>();
+        if (name.EndsWith("Async", StringComparison.Ordinal)) roles.Add("asynchronous operation");
+        if (name.Contains("Handler", StringComparison.Ordinal)) roles.Add("event/command handler");
+        if (name.Contains("Controller", StringComparison.Ordinal)) roles.Add("entry point (controller)");
+        if (name.Contains("Repository", StringComparison.Ordinal)) roles.Add("data access");
+        if (name.Contains("Validator", StringComparison.Ordinal)) roles.Add("validation boundary");
+        if (name.Contains("Factory", StringComparison.Ordinal)) roles.Add("construction");
+        if (name.Contains("Service", StringComparison.Ordinal)) roles.Add("service/orchestration");
+        if (name.StartsWith("Get", StringComparison.Ordinal) || name.StartsWith("Find", StringComparison.Ordinal)) roles.Add("read/query");
+        if (name.StartsWith("Save", StringComparison.Ordinal) || name.StartsWith("Update", StringComparison.Ordinal)) roles.Add("write/mutation");
+        sb.Append(roles.Count == 0 ? "General-purpose member." : "Roles: " + string.Join(", ", roles.Distinct()) + ".");
+    }
+}

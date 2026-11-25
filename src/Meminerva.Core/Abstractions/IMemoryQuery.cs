@@ -1,0 +1,30 @@
+using Meminerva.Core.Model;
+
+namespace Meminerva.Core.Abstractions;
+
+/// <summary>
+/// The query surface a coding agent (or a human) uses over the memory layer.
+/// Structured traversal answers "what breaks if I change X"; semantic search
+/// answers "where is the auth stuff".
+/// </summary>
+public interface IMemoryQuery
+{
+    IReadOnlyList<SymbolSearchResult> FindSymbol(string query, int limit = 10);
+
+    IReadOnlyList<GraphNode> GetCallers(string symbolId, int depth = 1);
+    IReadOnlyList<GraphNode> GetCallees(string symbolId, int depth = 1);
+    IReadOnlyList<GraphNode> GetImplementations(string symbolId);
+    IReadOnlyList<GraphNode> GetSubtypes(string symbolId);
+    IReadOnlyList<GraphNode> GetMembers(string typeId);
+    IReadOnlyList<GraphNode> GetUsage(string symbolId);
+    IReadOnlyList<GraphNode> GetConcepts(string symbolId);
+
+    /// <summary>Lexical summary search (no embeddings required).</summary>
+    IReadOnlyList<SummaryHit> SearchSummaries(string query, int limit = 5, SummaryLayer? layer = null);
+
+    /// <summary>Semantic summary search; falls back to lexical when no embeddings are wired.</summary>
+    Task<IReadOnlyList<SummaryHit>> SearchSummariesAsync(string query, int limit = 5, SummaryLayer? layer = null, CancellationToken ct = default);
+
+    /// <summary>Composite retrieval: semantic seeds + graph expansion.</summary>
+    Task<RetrievalResult> QueryAsync(string question, int hops = 1, int limit = 5, CancellationToken ct = default);
+}

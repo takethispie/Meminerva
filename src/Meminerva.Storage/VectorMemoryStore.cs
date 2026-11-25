@@ -1,0 +1,77 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using Meminerva.Core.Model;
+
+namespace Meminerva.Storage;
+
+/// <summary>In-memory embedding store with cosine search and JSON persistence.</summary>
+public sealed class VectorMemoryStore
+{
+    private static readonly JsonSerializerOptions Options = new()
+    {
+        Converters = { new JsonStringEnumConverter() },
+    };
+
+    private readonly List<VectorRecord> _items = new();
+
+    public int Count => _items.Count;
+
+    public void Clear() => _items.Clear();
+
+    public void Add(string ownerId, SummaryLayer layer, float[] vector)
+    {
+        if (vector.Length == 0) return;
+        _items.RemoveAll(i => i.OwnerId == ownerId && i.Layer == layer);
+        _items.Add(new VectorRecord { OwnerId = ownerId, Layer = layer, Vector = vector });
+    }
+
+    public IReadOnlyList<(string OwnerId, SummaryLayer Layer, double Score)> Search(float[] query, int limit = 5, SummaryLayer? layer = null)
+    {
+        if (query.Length == 0) return Array.Empty<(string, SummaryLayer, double)>();
+        return _items
+            .Where(i => layer is null || i.Layer == layer)
+            .Select(i => (i.OwnerId, i.Layer, Score: Cosine(query, i.Vector)))
+            .Where(r => r.Score > 0)
+            .OrderByDescending(r => r.Score)
+            .Take(limit)
+            .ToList();
+    }
+
+    public async Task SaveAsync(string path, CancellationToken ct = default)
+    {
+        var dir = Path.GetDirectoryName(Path.GetFullPath(path));
+        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+        await using var fs = File.Create(path);
+        await JsonSerializer.SerializeAsync(fs, _items, Options, ct).ConfigureAwait(false);
+    }
+
+    public async Task LoadAsync(string path, CancellationToken ct = default)
+    {
+        if (!File.Exists(path)) return;
+        await using var fs = File.OpenRead(path);
+        var records = await JsonSerializer.DeserializeAsync<List<VectorRecord>>(fs, Options, ct).ConfigureAwait(false);
+        _items.Clear();
+        if (records is not null) _items.AddRange(records);
+    }
+
+    private static double Cosine(float[] a, float[] b)
+    {
+        int n = Math.Min(a.Length, b.Length);
+        double dot = 0, na = 0, nb = 0;
+        for (int i = 0; i < n; i++)
+        {
+            dot += a[i] * b[i];
+            na += a[i] * a[i];
+            nb += b[i] * b[i];
+        }
+        if (na == 0 || nb == 0) return 0;
+        return dot / (Math.Sqrt(na) * Math.Sqrt(nb));
+    }
+
+    private sealed class VectorRecord
+    {
+        public string OwnerId { get; set; } = "";
+        public SummaryLayer Layer { get; set; }
+        public float[] Vector { get; set; } = Array.Empty<float>();
+    }
+}
