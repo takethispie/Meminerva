@@ -5,3 +5,5 @@ obj/
 
 # Meminerva artifacts (index + embeddings)
 .meminerva/
+.meminerva-live/
+.livecheck.*/
