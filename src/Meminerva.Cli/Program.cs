@@ -93,19 +93,35 @@ try
                 }
             }
 
-            var pipeline = new SummaryPipeline(graph, summarizer);
+            var pipeline = new SummaryPipeline(graph, summarizer,
+                flush: g => store.SaveAsync(g),
+                progress: message => Console.WriteLine($"  {message}"));
+
             var report = await pipeline.RunAsync(new SummaryPipelineOptions { Force = force });
             DomainConceptExtractor.Extract(graph);
-            var vectors = new VectorMemoryStore();
-            var embedded = await EmbeddingIndexer.BuildAsync(graph, embedder, vectors);
+
+            // Persist the summaries BEFORE the embedding step: chat calls are the expensive part
+            // and must survive an embedding failure.
             await store.SaveAsync(graph);
-            await vectors.SaveAsync(vectorPath);
-            await EmbeddingMeta.SaveAsync(Path.Combine(artifactDir, "embeddings.meta.json"),
-                new EmbeddingMeta(embedder.Name, embedder.Dimensions));
             Console.WriteLine($"Summaries: {report}");
             Console.WriteLine($"Domain concepts: {graph.Concepts.Count}");
-            Console.WriteLine($"Embedded {embedded} summaries ({embedder.Name}).");
             foreach (var err in report.Errors.Take(5)) Console.WriteLine($"  ! {err}");
+
+            var vectors = new VectorMemoryStore();
+            try
+            {
+                var embedded = await EmbeddingIndexer.BuildAsync(graph, embedder, vectors);
+                await vectors.SaveAsync(vectorPath);
+                await EmbeddingMeta.SaveAsync(Path.Combine(artifactDir, "embeddings.meta.json"),
+                    new EmbeddingMeta(embedder.Name, embedder.Dimensions));
+                Console.WriteLine($"Embedded {embedded} summaries ({embedder.Name}).");
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine(
+                    $"Embedding failed: {ex.Message}\n" +
+                    "  Summaries are saved. Semantic search will use lexical matching until embeddings succeed.");
+            }
             break;
         }
 
@@ -198,7 +214,9 @@ try
             Console.WriteLine($"  chat model:  {settings.ChatModel}");
             Console.WriteLine($"  embeddings:  {settings.EmbeddingModel} ({settings.EmbeddingDimensions} dims)");
             Console.WriteLine($"  endpoint:    {settings.BaseUrl}");
-            Console.WriteLine($"  api key:     present ({settings.ApiKey!.Length} chars, not shown)");
+            Console.WriteLine(settings.ApiKey is null
+                ? "  api key:     none (keyless endpoint via MEMINERVA_ALLOW_NO_KEY=1)"
+                : $"  api key:     present ({settings.ApiKey.Length} chars, not shown)");
             if (settings.EmbeddingBaseUrl is not null) Console.WriteLine($"  embed URL:   {settings.EmbeddingBaseUrl}");
             if (settings.HttpReferer is not null) Console.WriteLine($"  referer:     {settings.HttpReferer}");
             break;

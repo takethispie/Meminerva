@@ -146,4 +146,20 @@ public class SummaryTests
         Assert.Contains("PlaceOrder", domain);
     }
 
+
+    [Fact]
+    public async Task Pipeline_checkpoints_partial_progress()
+    {
+        var graph = Indexed();
+        var flushes = 0;
+
+        var pipeline = new SummaryPipeline(graph, new DeterministicSummarizer(),
+            flush: _ => { flushes++; return Task.CompletedTask; });
+
+        await pipeline.RunAsync(new SummaryPipelineOptions { FlushEvery = 1 });
+
+        // A long run must be able to persist what it has already paid for.
+        Assert.True(flushes > 0, "expected the flush hook to be called");
+    }
+
 }

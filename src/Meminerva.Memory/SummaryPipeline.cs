@@ -18,6 +18,12 @@ public sealed class SummaryPipelineOptions
 
     /// <summary>Regenerate everything, ignoring content hashes.</summary>
     public bool Force { get; set; }
+
+    /// <summary>
+    /// Persist partial progress every N symbols. A long LLM run that fails near the end must
+    /// not throw away the calls already paid for. 0 disables.
+    /// </summary>
+    public int FlushEvery { get; set; } = 100;
 }
 
 /// <summary>Outcome of a summarization run.</summary>
@@ -43,12 +49,22 @@ public sealed class SummaryPipeline
     private readonly CodeGraph _graph;
     private readonly ISummarizer _summarizer;
     private readonly NeighborhoodBuilder _neighborhood;
+    private readonly Func<CodeGraph, Task>? _flush;
+    private readonly Action<string>? _progress;
 
-    public SummaryPipeline(CodeGraph graph, ISummarizer summarizer)
+    /// <param name="flush">
+    /// Optional hook invoked every <see cref="SummaryPipelineOptions.FlushEvery"/> symbols so a
+    /// long run can persist partial progress instead of losing it to a late failure.
+    /// </param>
+    /// <param name="progress">Optional progress sink.</param>
+    public SummaryPipeline(CodeGraph graph, ISummarizer summarizer,
+        Func<CodeGraph, Task>? flush = null, Action<string>? progress = null)
     {
         _graph = graph;
         _summarizer = summarizer;
         _neighborhood = new NeighborhoodBuilder(graph);
+        _flush = flush;
+        _progress = progress;
     }
 
     public async Task<SummaryReport> RunAsync(SummaryPipelineOptions? options = null, CancellationToken ct = default)
@@ -59,6 +75,7 @@ public sealed class SummaryPipeline
 
         var targets = _graph.NodesOfKind(NodeKind.Member).ToList();
         if (opts.IncludeTypes) targets.AddRange(_graph.NodesOfKind(NodeKind.Type));
+        var processed = 0;
 
         foreach (var node in targets)
         {
@@ -101,6 +118,13 @@ public sealed class SummaryPipeline
                     report.Errors.Add($"{key}: {ex.Message}");
                     if (report.Errors.Count > 20) report.Errors.RemoveAt(0);
                 }
+            }
+
+            processed++;
+            if (opts.FlushEvery > 0 && _flush is not null && processed % opts.FlushEvery == 0)
+            {
+                await _flush(_graph).ConfigureAwait(false);
+                _progress?.Invoke($"summarized {processed}/{targets.Count} symbols (progress saved)");
             }
         }
 
