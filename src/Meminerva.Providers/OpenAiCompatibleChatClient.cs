@@ -31,17 +31,14 @@ public sealed class OpenAiCompatibleChatClient : IChatClient
         _ownsHttp = ownsHttp;
     }
 
-    public static OpenAiCompatibleChatClient Create(string baseUrl, string? apiKey, string model)
-    {
-        var http = new HttpClient
-        {
-            BaseAddress = new Uri(baseUrl.TrimEnd('/') + "/"),
-            Timeout = TimeSpan.FromMinutes(5),
-        };
-        if (!string.IsNullOrWhiteSpace(apiKey))
-            http.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", apiKey);
-        return new OpenAiCompatibleChatClient(http, model, ownsHttp: true);
-    }
+    public static OpenAiCompatibleChatClient Create(
+        string baseUrl,
+        string? apiKey,
+        string model,
+        string? httpReferer = null,
+        string? appTitle = null,
+        HttpMessageHandler? handler = null) =>
+        new(OpenAiHttp.Create(baseUrl, apiKey, httpReferer, appTitle, handler), model, ownsHttp: true);
 
     public async Task<ChatResponse> GetResponseAsync(
         IEnumerable<ChatMessage> messages,

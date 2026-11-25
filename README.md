@@ -194,6 +194,35 @@ await pipeline.RunAsync();
 `Concept:` line. The LLM path is verified offline in tests with a stub `IChatClient` and a
 fake `HttpMessageHandler`, so no network or key is needed to run CI.
 
+### OpenRouter
+
+OpenRouter speaks the same OpenAI-compatible surface for both chat and embeddings, so it works
+with the provider above — with three specifics handled for you:
+
+```bash
+export MEMINERVA_BASE_URL=https://openrouter.ai/api/v1
+export MEMINERVA_API_KEY=sk-or-...
+# model ids MUST be "provider/model" — bare names 404 on OpenRouter:
+export MEMINERVA_CHAT_MODEL=anthropic/claude-3.5-sonnet
+export MEMINERVA_EMBED_MODEL=openai/text-embedding-3-small   # omitting these defaults to the slugs below
+# optional, only affects OpenRouter leaderboard placement:
+export MEMINERVA_HTTP_REFERER=https://your-app.example
+export MEMINERVA_APP_TITLE=Meminerva
+dotnet run --project src/Meminerva.Cli -- summarize --llm
+```
+
+1. **Model slugs.** `ProviderFactory` detects the `openrouter.ai` host and defaults to
+   `openai/gpt-4o-mini` + `openai/text-embedding-3-small`; `ProviderFactory.OpenRouter(apiKey)`
+   gives the same preset programmatically.
+2. **Attribution headers.** `MEMINERVA_HTTP_REFERER` / `MEMINERVA_APP_TITLE` are sent as
+   `HTTP-Referer` and `X-OpenRouter-Title`. Optional, but `HTTP-Referer` is required for app
+   attribution.
+3. **`encoding_format: "float"`** is sent explicitly, so a provider default of `base64` can't
+   break vector parsing.
+
+If you want OpenRouter for chat but a different embeddings endpoint, set
+`MEMINERVA_EMBED_BASE_URL` / `MEMINERVA_EMBED_API_KEY` independently.
+
 ---
 
 ## Incremental indexing

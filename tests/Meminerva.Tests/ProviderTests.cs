@@ -9,6 +9,7 @@ using Microsoft.Extensions.AI;
 
 namespace Meminerva.Tests;
 
+[Collection("environment")]
 public class ProviderTests
 {
     private static HttpClient ClientWith(FakeHttpHandler handler) =>

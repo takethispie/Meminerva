@@ -31,21 +31,19 @@ public sealed class OpenAiCompatibleEmbeddingProvider : IEmbeddingProvider
     public string Name => $"openai-compat:{_model}";
     public int Dimensions => _dimensions;
 
-    public static OpenAiCompatibleEmbeddingProvider Create(string baseUrl, string? apiKey, string model, int dimensions = 1536)
-    {
-        var http = new HttpClient
-        {
-            BaseAddress = new Uri(baseUrl.TrimEnd('/') + "/"),
-            Timeout = TimeSpan.FromMinutes(5),
-        };
-        if (!string.IsNullOrWhiteSpace(apiKey))
-            http.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", apiKey);
-        return new OpenAiCompatibleEmbeddingProvider(http, model, dimensions, ownsHttp: true);
-    }
+    public static OpenAiCompatibleEmbeddingProvider Create(
+        string baseUrl,
+        string? apiKey,
+        string model,
+        int dimensions = 1536,
+        string? httpReferer = null,
+        string? appTitle = null,
+        HttpMessageHandler? handler = null) =>
+        new(OpenAiHttp.Create(baseUrl, apiKey, httpReferer, appTitle, handler), model, dimensions, ownsHttp: true);
 
     public async Task<float[]> EmbedAsync(string text, CancellationToken ct = default)
     {
-        var request = new EmbeddingRequest(_model, new[] { text });
+        var request = new EmbeddingRequest(_model, new[] { text }, "float");
         using var content = new StringContent(JsonSerializer.Serialize(request, Json), Encoding.UTF8, "application/json");
         using var response = await _http.PostAsync("embeddings", content, ct).ConfigureAwait(false);
 
@@ -66,7 +64,12 @@ public sealed class OpenAiCompatibleEmbeddingProvider : IEmbeddingProvider
         if (_ownsHttp) _http.Dispose();
     }
 
-    private sealed record EmbeddingRequest(string Model, string[] Input);
+    // Explicit names: camelCase policy would emit "encodingFormat", but the API expects
+    // snake_case "encoding_format" and would silently ignore the unknown field.
+    private sealed record EmbeddingRequest(
+        [property: JsonPropertyName("model")] string Model,
+        [property: JsonPropertyName("input")] string[] Input,
+        [property: JsonPropertyName("encoding_format")] string EncodingFormat);
     private sealed record EmbeddingDto(EmbedDto[]? Data);
     private sealed record EmbedDto(float[]? Embedding);
 }
