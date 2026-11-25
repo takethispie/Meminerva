@@ -183,6 +183,27 @@ try
             break;
         }
 
+        case "provider":
+        {
+            var settings = ProviderFactory.FromEnvironment();
+            if (settings is null)
+            {
+                Console.WriteLine("No credentials found, so --llm would silently fall back to deterministic summaries.");
+                Console.WriteLine("Set MEMINERVA_API_KEY (plus MEMINERVA_BASE_URL / MEMINERVA_CHAT_MODEL for non-OpenAI endpoints).");
+                Console.WriteLine($"OpenRouter: MEMINERVA_BASE_URL={ProviderFactory.OpenRouterBaseUrl} with provider/model slugs.");
+                return 4;
+            }
+
+            Console.WriteLine("Provider resolved for --llm:");
+            Console.WriteLine($"  chat model:  {settings.ChatModel}");
+            Console.WriteLine($"  embeddings:  {settings.EmbeddingModel} ({settings.EmbeddingDimensions} dims)");
+            Console.WriteLine($"  endpoint:    {settings.BaseUrl}");
+            Console.WriteLine($"  api key:     present ({settings.ApiKey!.Length} chars, not shown)");
+            if (settings.EmbeddingBaseUrl is not null) Console.WriteLine($"  embed URL:   {settings.EmbeddingBaseUrl}");
+            if (settings.HttpReferer is not null) Console.WriteLine($"  referer:     {settings.HttpReferer}");
+            break;
+        }
+
         default:
             Console.Error.WriteLine($"unknown command: {command}");
             PrintHelp();
@@ -243,6 +264,7 @@ meminerva - a code knowledge-graph memory layer for C#
   meminerva neighborhood <symbolId>   Structural context of a symbol
   meminerva concepts                  List extracted domain concepts
   meminerva stats                     Graph statistics
+  meminerva provider                  Show the resolved --llm provider config (no secrets)
 
   --out <dir>   Artifact directory (default: .meminerva)
   --llm         Use the OpenAI-compatible endpoint from the environment

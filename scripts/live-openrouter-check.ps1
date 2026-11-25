@@ -83,6 +83,10 @@ if (-not $key) {
     exit 2
 }
 
+# The CLI runs as a child process and reads MEMINERVA_API_KEY from the environment, so it
+# must be set in $env: - without this, --llm silently falls back to deterministic summaries.
+$env:MEMINERVA_API_KEY = $key
+
 $script:Headers = @{
     Authorization        = "Bearer $key"
     'HTTP-Referer'       = $(if ($env:MEMINERVA_HTTP_REFERER) { $env:MEMINERVA_HTTP_REFERER } else { 'https://localhost/meminerva' })

@@ -19,11 +19,40 @@ public sealed class RoslynCodeIndexer : ICodeIndexer
     private static readonly Regex XmlTag = new(@"<[^>]+>", RegexOptions.Compiled);
     private static readonly Regex Whitespace = new(@"\s+", RegexOptions.Compiled);
 
-    /// <summary>Index a .sln or .csproj on disk (uses MSBuild).</summary>
+    /// <summary>Index a .sln / .csproj on disk, or a directory containing exactly one of them.</summary>
     public async Task<CodeGraph> IndexAsync(string solutionOrProjectPath, IndexingOptions? options = null, CancellationToken ct = default)
     {
         MSBuildBootstrap.EnsureRegistered();
-        return await IndexWithMSBuildAsync(solutionOrProjectPath, options ?? new IndexingOptions(), ct).ConfigureAwait(false);
+        var resolved = ResolveTarget(solutionOrProjectPath);
+        return await IndexWithMSBuildAsync(resolved, options ?? new IndexingOptions(), ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Accepts a .sln / .csproj, or a directory holding exactly one of them, so "index this
+    /// folder" does the obvious thing instead of failing with a confusing extension error.
+    /// </summary>
+    public static string ResolveTarget(string path)
+    {
+        if (!Directory.Exists(path)) return path;
+
+        var full = Path.GetFullPath(path);
+        var solutions = Directory.EnumerateFiles(full, "*.sln", SearchOption.TopDirectoryOnly).ToList();
+        if (solutions.Count == 1) return solutions[0];
+
+        var projects = Directory.EnumerateFiles(full, "*.csproj", SearchOption.TopDirectoryOnly).ToList();
+        if (projects.Count == 1) return projects[0];
+
+        // .slnx (the .NET 10 default) cannot be opened by MSBuildWorkspace - say so explicitly.
+        if (solutions.Count == 0 && projects.Count == 0
+            && Directory.EnumerateFiles(full, "*.slnx", SearchOption.TopDirectoryOnly).Any())
+        {
+            throw new FileNotFoundException(
+                $"'{full}' contains only a .slnx, which MSBuildWorkspace cannot open. " +
+                "Create a classic solution with: dotnet new sln --format sln");
+        }
+
+        throw new FileNotFoundException(
+            $"'{full}' contains {solutions.Count} solution(s) and {projects.Count} project(s) at the top level; pass one explicitly.");
     }
 
     // Kept separate + NoInlining so MSBuild types are not touched before registration.

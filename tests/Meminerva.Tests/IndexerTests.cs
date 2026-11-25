@@ -122,4 +122,46 @@ public class IndexerTests
         Assert.Empty(dangling);
     }
 
+
+    [Fact]
+    public void ResolveTarget_accepts_a_directory_with_a_single_project()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), $"meminerva-target-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(dir);
+        try
+        {
+            File.WriteAllText(Path.Combine(dir, "Only.csproj"), "<Project />");
+
+            var resolved = RoslynCodeIndexer.ResolveTarget(dir);
+
+            Assert.EndsWith("Only.csproj", resolved);
+        }
+        finally { Directory.Delete(dir, recursive: true); }
+    }
+
+    [Fact]
+    public void ResolveTarget_prefers_a_solution_and_rejects_ambiguity()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), $"meminerva-target-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(dir);
+        try
+        {
+            File.WriteAllText(Path.Combine(dir, "A.csproj"), "<Project />");
+            File.WriteAllText(Path.Combine(dir, "B.csproj"), "<Project />");
+
+            // Two projects, no solution: ambiguous, so it must refuse rather than guess.
+            Assert.Throws<FileNotFoundException>(() => RoslynCodeIndexer.ResolveTarget(dir));
+
+            File.WriteAllText(Path.Combine(dir, "The.sln"), "");
+            Assert.EndsWith("The.sln", RoslynCodeIndexer.ResolveTarget(dir));
+        }
+        finally { Directory.Delete(dir, recursive: true); }
+    }
+
+    [Fact]
+    public void ResolveTarget_passes_through_an_explicit_file()
+    {
+        Assert.Equal("thing.sln", RoslynCodeIndexer.ResolveTarget("thing.sln"));
+    }
+
 }

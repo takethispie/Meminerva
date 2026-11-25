@@ -70,6 +70,10 @@ USAGE
     exit 2
 fi
 
+# The CLI runs as a child process, so the key must be EXPORTED - a plain shell variable is
+# invisible to it and --llm would silently fall back to deterministic summaries.
+export MEMINERVA_API_KEY
+
 # NOTE: the temp dir must be a Windows-visible path — native curl.exe cannot write to MSYS
 # '/tmp/...'. A relative dir inside the repo works and is cleaned up on exit.
 TMP="$(mktemp -d ./.livecheck.XXXXXX)"
