@@ -43,12 +43,25 @@ public sealed class IncrementalIndexer
             // cheaper as a full pass than as a surgical merge.
             if (changed.Count * 2 <= Math.Max(1, current.Hashes.Count))
             {
+                // Snapshot before re-indexing: the indexer mutates the graph it is handed as a seed, so
+                // once it returns, `previous` and the result are the same object and the summaries it
+                // removed are already gone from it.
+                var before = previous?.Summaries.Values.ToList();
+
                 var incremental = await _indexer
                     .IndexIncrementalAsync(solutionOrProjectPath, previous,
                         changed.Select(file => Path.Combine(root, file)).ToList(), null, ct)
                     .ConfigureAwait(false);
 
-                return new IncrementalResult(incremental, current, changed.Count, ReusedAll: false, Strategy: "incremental");
+                // The surgical path has already dropped what it invalidated; this only reports it. It
+                // mattered to report it: leaving these at their defaults printed "summariesDropped=0"
+                // for a run that had dropped hundreds, which is the one number a caller needs to know
+                // what the next summarisation will cost.
+                var accounting = GraphMerge.Account(incremental, before);
+                return new IncrementalResult(incremental, current, changed.Count, ReusedAll: false,
+                    SummariesReused: accounting.SummariesReused,
+                    SummariesDropped: accounting.SummariesDropped,
+                    Strategy: "incremental");
             }
         }
 

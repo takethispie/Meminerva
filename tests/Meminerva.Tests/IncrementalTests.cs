@@ -170,4 +170,62 @@ public class IncrementalTests
         Assert.Contains(graph.Outgoing(go.Id, EdgeKind.Calls), e => e.TargetId == work.Id);
     }
 
+    [Fact]
+    public async Task Merge_carries_rollups_over_instead_of_rebuilding_them_every_time()
+    {
+        var v1 = new RoslynCodeIndexer().IndexCompilation(TestCompilation.Create(), "SampleShop");
+        await new SummaryPipeline(v1, new DeterministicSummarizer()).RunAsync();
+
+        var orderService = v1.Nodes.Values.Single(n => n.Name == "OrderService");
+        var rollupKey = $"{orderService.Id}::{SummaryLayer.Rollup}";
+        Assert.True(v1.Summaries.ContainsKey(rollupKey));
+
+        // A rollup's hash covers its *inputs* - the member summaries - not its owner's source, so
+        // comparing it to the type's hash never matched and every rollup was dropped on every re-index.
+        Assert.NotEqual(orderService.SourceHash, v1.Summaries[rollupKey].SourceHash);
+
+        var v2 = new RoslynCodeIndexer().IndexCompilation(TestCompilation.Create(), "SampleShop");
+        var report = GraphMerge.CarryOver(v2, v1);
+
+        Assert.True(v2.Summaries.ContainsKey(rollupKey), "the rollup was dropped instead of carried over");
+        Assert.True(report.SummariesReused > 0);
+    }
+
+    private const string TwoMethodsBefore =
+        "namespace Shop; public sealed class OrderService { public bool Charge(decimal a) => a > 0m; public bool Other(decimal a) => a < 9m; }";
+
+    private const string TwoMethodsAfter =
+        "namespace Shop; public sealed class OrderService { public bool Charge(decimal a) => a != 0m; public bool Other(decimal a) => a < 9m; }";
+
+    [Fact]
+    public async Task Account_reports_what_a_surgical_re_index_invalidated()
+    {
+        var indexer = new RoslynCodeIndexer();
+        var graph = indexer.IndexCompilation(
+            TestCompilation.CreateFrom(("A.cs", TwoMethodsBefore), ("B.cs", NotifierSource)), "Shop");
+        await new SummaryPipeline(graph, new DeterministicSummarizer()).RunAsync();
+
+        // Snapshot first: the indexer mutates the graph it is handed as a seed, so once it returns its
+        // live collection IS the result and the records it removed are already gone from it.
+        var before = graph.Summaries.Values.ToList();
+        Assert.True(before.Count > 0);
+
+        // Only Charge's body changes, but summaries are removed per FILE - so Other's summaries go too,
+        // even though its own hash is untouched. B.cs is not re-walked, so its summaries must survive.
+        indexer.IndexCompilation(
+            TestCompilation.CreateFrom(("A.cs", TwoMethodsAfter), ("B.cs", NotifierSource)),
+            "Shop", changedFiles: new[] { "A.cs" }, seed: graph);
+
+        var report = GraphMerge.Account(graph, before);
+
+        Assert.True(report.SummariesDropped > 0, "the invalidated summaries went unreported");
+        Assert.True(report.SummariesReused > 0);
+        Assert.Equal(before.Count, report.SummariesReused + report.SummariesDropped);
+
+        // The invariant the first version broke: a summary removed with its file was still counted as
+        // fine because its owner had been re-extracted with an unchanged hash.
+        Assert.True(report.SummariesReused <= graph.Summaries.Count,
+            $"reused={report.SummariesReused} exceeds the {graph.Summaries.Count} the graph holds");
+    }
+
 }
