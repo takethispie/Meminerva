@@ -36,6 +36,7 @@ public sealed class LlmSummarizer : ISummarizer
         {
             Text = text.Trim(),
             Confidence = 0.7,
+            Provenance = Provenance.Llm,
             CitedSymbols = PromptBuilder.ExtractCitations(text),
             ConceptName = request.Layer == SummaryLayer.Domain ? ExtractConcept(text) : null,
         };

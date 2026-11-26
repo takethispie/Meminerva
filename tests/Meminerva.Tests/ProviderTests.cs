@@ -91,10 +91,14 @@ public class ProviderTests
     [Fact]
     public void Factory_returns_null_without_credentials_and_settings_with_them()
     {
-        var savedKey = Environment.GetEnvironmentVariable("MEMINERVA_API_KEY");
+        // Must not depend on the ambient environment (e.g. a shell with MEMINERVA_ALLOW_NO_KEY=1),
+        // so clear every variable the factory reads.
+        string[] keys = { "MEMINERVA_API_KEY", "MEMINERVA_ALLOW_NO_KEY", "MEMINERVA_BASE_URL" };
+        var saved = keys.ToDictionary(k => k, Environment.GetEnvironmentVariable);
         try
         {
-            Environment.SetEnvironmentVariable("MEMINERVA_API_KEY", null);
+            foreach (var key in keys) Environment.SetEnvironmentVariable(key, null);
+
             Assert.Null(ProviderFactory.FromEnvironment());
             Assert.False(ProviderFactory.TryFromEnvironment(out _, out _));
 
@@ -105,7 +109,7 @@ public class ProviderTests
         }
         finally
         {
-            Environment.SetEnvironmentVariable("MEMINERVA_API_KEY", savedKey);
+            foreach (var (key, value) in saved) Environment.SetEnvironmentVariable(key, value);
         }
     }
 

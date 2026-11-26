@@ -13,6 +13,9 @@ public sealed class SummaryResult
 {
     public string Text { get; set; } = "";
     public double Confidence { get; set; } = 0.5;
+
+    /// <summary>How this summary was produced; drives the provenance of inferred concepts.</summary>
+    public Provenance Provenance { get; set; } = Provenance.Heuristic;
     public List<string> CitedSymbols { get; set; } = new();
 
     /// <summary>Optional domain concept name inferred while summarizing (Domain layer).</summary>

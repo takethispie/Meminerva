@@ -110,6 +110,15 @@ public sealed class SummaryPipeline
                         Confidence = result.Confidence,
                         CitedSymbols = result.CitedSymbols,
                     };
+                    // A summarizer's own domain modelling belongs in the graph. The deterministic
+                    // summarizer is excluded so DomainConceptExtractor stays the one heuristic authority.
+                    if (layer == SummaryLayer.Domain
+                        && result.Provenance != Provenance.Heuristic
+                        && !string.IsNullOrWhiteSpace(result.ConceptName))
+                    {
+                        DomainConceptExtractor.Record(_graph, node, result.ConceptName!, result.Provenance, result.Confidence);
+                    }
+
                     report.Generated++;
                 }
                 catch (Exception ex)
