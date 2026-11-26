@@ -55,7 +55,7 @@ Two retrieval modes, used together:
 | `Meminerva.Providers` | Real providers: OpenAI-compatible `IChatClient` + embeddings (no heavy SDK) |
 | `Meminerva.Query` | `MemoryQueryEngine`: traversal + semantic retrieval + composite query |
 | `Meminerva.Cli` | End-to-end command line: index → summarize → query |
-| `Meminerva.Tests` | xUnit: 29 tests — indexer, query, summarization, providers, store, incremental |
+| `Meminerva.Tests` | xUnit: 62 tests — indexer, query, retrieval, summarization, providers, store, incremental |
 
 ---
 
@@ -235,9 +235,20 @@ If you want OpenRouter for chat but a different embeddings endpoint, set
 `--incremental` keeps a content-hash manifest (`files.json`) and a previous graph:
 
 - **Nothing changed** → the previous graph is returned untouched; Roslyn is not run at all.
-- **Something changed** → re-index, then carry over summaries whose owner still exists with an
-  identical `SourceHash`. Because the hash folds in the call neighborhood, a change invalidates
-  exactly the affected summaries and nothing else.
+- **Something changed** → only the changed files are re-extracted. Untouched files keep their
+  nodes, edges and summaries; summaries belonging to changed symbols are dropped, and a changed
+  symbol's neighbours have their `SourceHash` shift so exactly the affected summaries regenerate.
+- **Most of the tree changed** → a full pass is cheaper than a surgical merge, and the reported
+  `strategy` says which path ran (`reused` / `incremental` / `full`).
+
+Edges are dropped by *source*, never by target: an edge from an untouched file into a changed one
+is still derived from unchanged source, and the untouched file is never re-walked — dropping it by
+target loses it permanently. Verified by comparing an incremental graph against a full one: node
+signatures and edge sets are identical (1078 nodes / 4619 edges both ways on this repo).
+
+> The incremental path trusts its seed graph, and a renamed symbol can leave incoming edges from
+> untouched files stale. That case is detected and reported as an index warning; a full index is
+> always the ground truth.
 
 ```
 Incremental: changedFiles=50 reusedAll=False summariesReused=1373 summariesDropped=102
@@ -308,6 +319,35 @@ A missing index is reported as an actionable message from the tool, not a server
 
 ---
 
+## Retrieval
+
+`recall` uses both retrievers, because neither is sufficient alone:
+
+1. **BM25** over the summary corpus — pins exact identifiers (`PlaceOrder`,
+   `EdgeKind.References`) that embeddings blur. The tokenizer splits camelCase, so "query engine"
+   finds `MemoryQueryEngine`.
+2. **Vector search** over summary embeddings — catches paraphrases sharing no terms.
+3. **Reciprocal rank fusion** (k = 60) merges the rankings: a candidate found by either retriever
+   survives, and one found by both rises.
+4. **Reranking** on query-term coverage and symbol-name agreement.
+
+The reranker blends the fused score (weight 1.0) with coverage (0.6) and name agreement (0.4)
+rather than scoring on lexical signals alone: a purely lexical reranker scores a vector-only match
+at zero and truncates it, cancelling the embeddings retriever for exactly the queries it exists to
+serve. `IReranker` is pluggable, so a cross-encoder or LLM reranker can replace `HeuristicReranker`.
+
+---
+
+## Continuous integration
+
+`.github/workflows/ci.yml` restores, builds and tests on Ubuntu **and** Windows. The suite needs no
+API key and no network — provider paths run against a stub `IChatClient` and a fake
+`HttpMessageHandler`, and Roslyn tests build in-memory compilations instead of loading MSBuild. A
+final step asserts the CLI still reports *no credentials* when none are set, guarding that
+offline guarantee.
+
+---
+
 ## Extending
 
 - **Storage**: `IGraphStore` is pluggable (JSON, SQLite, in-memory ship today). A Postgres
@@ -329,5 +369,7 @@ A missing index is reported as an actionable message from the tool, not a server
 - Edges to external/framework types point at ids with no node in the graph; queries skip
   them. Creating placeholder nodes for framework types is a deliberate non-goal so far.
 - The domain concept extractor is heuristic, not semantic.
-- Incremental indexing still runs the full Roslyn pass on any change (it saves the expensive
-  summarization, not the extraction).
+- The incremental path re-walks changed files only; a symbol renamed or deleted there can leave
+  incoming edges from untouched files stale. This is detected and reported, not silently ignored.
+- MSBuild solution loading still dominates indexing time (≈4s of a ≈5s run on this repo), so
+  incremental indexing saves far more in summarisation than in wall clock.

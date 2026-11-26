@@ -64,8 +64,8 @@ public sealed class RoslynCodeIndexer : ICodeIndexer
 
         // Without this, a project that fails to load is silently skipped and the graph simply
         // comes back smaller - the worst failure mode, because nothing looks wrong.
-        workspace.WorkspaceFailed += (_, e) =>
-            graph.Diagnostics.Add($"{e.Diagnostic.Kind}: {e.Diagnostic.Message}");
+        workspace.RegisterWorkspaceFailedHandler(e =>
+            graph.Diagnostics.Add($"{e.Diagnostic.Kind}: {e.Diagnostic.Message}"));
 
         var solution = await OpenAsync(workspace, path, ct).ConfigureAwait(false);
 
@@ -128,8 +128,8 @@ public sealed class RoslynCodeIndexer : ICodeIndexer
         DropChangedFileState(graph, changed);
 
         using var workspace = MSBuildWorkspace.Create();
-        workspace.WorkspaceFailed += (_, e) =>
-            graph.Diagnostics.Add($"{e.Diagnostic.Kind}: {e.Diagnostic.Message}");
+        workspace.RegisterWorkspaceFailedHandler(e =>
+            graph.Diagnostics.Add($"{e.Diagnostic.Kind}: {e.Diagnostic.Message}"));
 
         var solution = await OpenAsync(workspace, path, ct).ConfigureAwait(false);
 
