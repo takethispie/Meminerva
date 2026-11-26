@@ -537,7 +537,7 @@ it is the plain mean over questions; the two differ, and where they disagree the
 
 One index (`.meminerva-gpu`: 3829 summaries, 3712 model-written), one answer call per question per
 strategy, `--context-budget` swept over 800 / 4000, token counts read back from the provider API, 0
-errors in every run.
+errors in every run, two answering models.
 
 **These numbers are a 124-question sample** (`--per-family 30`: Dependencies 30, Explain 30, Impact 30,
 Locate 34), replacing the 52-question sample this section previously reported. The sample change is
@@ -545,8 +545,17 @@ not cosmetic: at 52 questions two different recall bases happened to agree, and 
 every figure below names its basis and the earlier claims that did not survive are retired in place
 rather than quietly reworded.
 
-Measured on the cloud model — `deepseek/deepseek-v4.1-flash` over OpenRouter, embeddings served
-locally so retrieval is identical across runs:
+Local 16B model — `deepseek-coder-v2-lite-instruct`, served by LM Studio on a local GPU:
+
+| context budget | strategy | input tok/query | recall (gold-weighted) | perfect | tok / recovered symbol |
+|---|---|---|---|---|---|
+| 800 | **meminerva** | 846 | **53.6%** | 70/124 | **577** |
+| 800 | grep | 598 | 26.3% | 20/124 | 838 |
+| 4000 | **meminerva** | 2287 | **82.9%** | 90/124 | **894** |
+| 4000 | grep | 2327 | 34.4% | 27/124 | 2151 |
+
+Cloud model — `deepseek/deepseek-v4.1-flash` over OpenRouter, same index and summaries, embeddings
+still served locally so retrieval is identical across runs:
 
 | context budget | strategy | input tok/query | recall (gold-weighted) | perfect | tok / recovered symbol |
 |---|---|---|---|---|---|
@@ -555,50 +564,57 @@ locally so retrieval is identical across runs:
 | 4000 | **meminerva** | 2168 | **88.5%** | 95/124 | **921** |
 | 4000 | grep | 2256 | 63.3% | 61/124 | 1337 |
 
-**The headline is the two results that survived a 2.4x increase in sample size:**
+**The headline is the two results that held across both the sample increase and both models:**
 
-- **Same budget, the layer is worth about 25 recall points.** At 4000: 88.5% against 63.3%
-  (**+25.2 points**), against +25.6 at 52 questions. At 800: 63.0% against 38.1% (**+24.9 points**).
-- **The layer recovers a symbol for less context at every budget tried.** 591 tokens per recovered
-  symbol against grep's 731 at 800, and 921 against 1337 at 4000. The tightest budget remains the
-  cheapest operating point on both sides.
+- **At the same budget the layer is worth 25 to 49 recall points, and more where the model is weaker.**
+  On the 16B: +27.3 points at 800 (53.6% against 26.3%), +48.5 at 4000 (82.9% against 34.4%). On the
+  cloud model: +24.9 at 800 (63.0% against 38.1%), +25.2 at 4000 (88.5% against 63.3%). The weaker the
+  answerer, the more the layer is worth — 25 points at both budgets on the strong model, 27 and 49 on
+  the weak one.
+- **The layer recovers a symbol for less context in all four model-and-budget cells.** 577 against
+  grep's 838, and 894 against 2151, on the 16B; 591 against 731, and 921 against 1337, on the cloud
+  model. On the 16B at 4000 that is 2.4x less context per symbol recovered. The tightest budget
+  remains the cheapest operating point on both sides.
 
-**At a fifth of the budget the two are at parity, not ahead.** meminerva at 800 reaches 63.0%
-against grep's 63.3% at 4000 — a difference of 0.3 points, inside the 0.2-point spread measured
-between two identical repeats, for 2.3x fewer tokens per query (1,302 against 2,955). The per-family
-split is **mixed**: Impact favours the layer, Dependencies, Explain and Locate do not, so the family
-breakdown is 1 of 4 on the gold-weighted basis and 3 of 4 on the unweighted one. Parity at a fifth of
-the budget is the defensible statement.
+**At a fifth of the budget the outcome depends on the model, so it is stated per model.** Against grep
+at 4000, the layer at 800:
+
+- **on the 16B it wins: 53.6% against 34.4%, +19.2 points** (and +28.8 points unweighted), for 2.4x
+  fewer tokens per query. Per family on the gold-weighted basis it takes Dependencies, Explain and
+  Impact, and loses Locate — **3 of 4**.
+- **on the cloud model it is level: 63.0% against 63.3%, -0.2 points**, inside the 0.2-point spread
+  measured between two identical repeats. Unweighted that basis reads +9.3 points (74.7% against
+  65.4%), and the per-family split is mixed on both bases — 1 of 4 gold-weighted, 3 of 4 unweighted.
 
 Two claims this section used to make are **retired**, not reworded:
 
 - **"At 800 tokens the memory layer beats grep at 4000, in every family" is withdrawn.** It was a
   52-question claim, quoted without measuring the noise floor at the sample size it was quoted at. At
-  124 questions the comparison is parity on the gold-weighted basis (above) and the per-family split
-  is mixed. The replacement statement is *parity at a fifth of the budget*.
-- **"At an equal budget the layer costs ~11% more input tokens" is retired as factually wrong for
-  this data.** At 4000 the layer is now slightly *cheaper* per query in total tokens — 2,844 against
-  2,955, that is 3.8% less, where the 52-question sample had it 11% more. The honest form of the
-  original point is narrower: the layer's advantage is reaching that recall with far less context, not
-  being cheaper at any fixed budget.
+  124 questions the outcome splits by model as above, and no family set is unanimous on both bases.
+- **"At an equal budget the layer costs ~11% more input tokens" is retired as factually wrong for this
+  data.** At 4000 the layer is slightly *cheaper* per query in total tokens on both models — 2,844
+  against 2,955 on the cloud (3.8% less) — where the 52-question sample had it 11% more. The honest
+  form of the original point is narrower: reaching that recall with far less context is the advantage,
+  not being cheaper at any fixed budget.
 
 The 1500-token budget is no longer tabulated: it was measured at 52 questions and not repeated at 124,
 and mixing sample sizes in one table is exactly the error this revision is correcting.
 
 #### What the numbers do not support
 
-- **The invented-name count is no longer presented as a warning.** On the 124-question sample two
-  identical runs of the cloud model produced *identical* invented counts for the layer (453 and 453;
-  the baseline moved 264 to 189), and 98% of answers got the same perfect-verdict, with recall inside
-  0.2 points. The earlier swing (236 then 129, Explain 103 then 40) was an artifact of a 52-question
-  sample, not instability — so it is downgraded rather than deleted, and no invented-name claim is
-  made either way.
-- **The gap narrowing as the model improves is unverified at this sample size.** At 4000 the earlier
-  measurement gave +34 recall points on the local 16B model against +26 on the cloud one; that
-  comparison has to re-earn itself on 124 questions before it is quoted again.
+- **The invented-name count is not treated as a finding either way.** On the cloud model two identical
+  runs at 124 questions produced identical invented counts for the layer (453 and 453) and 98% of
+  answers got the same perfect-verdict, so the earlier 236-then-129 swing was a small-sample artifact.
+  The 16B model does invent far more with grep than with the layer at a tight budget (918 against 171
+  at 800), which is consistent with the rest of the weak-model result, but it is one run and not
+  quoted as a claim.
+- **The repeat spread is measured on the cloud model only.** The 0.2-point figure comes from two
+  identical cloud runs; the 16B budgets were each run once, so the local numbers carry an unmeasured
+  spread of at least that order and the 3-of-4 family split there should be read as a direction, not a
+  threshold.
 
-Scope: one codebase, 124 questions, one answering model so far. A signal for this repository, not a
-general claim.
+Scope: one codebase, 124 questions, two answering models. A signal for this repository, not a general
+claim.
 
 `.github/workflows/ci.yml` restores, builds and tests on Ubuntu **and** Windows. The suite needs no
 API key and no network — provider paths run against a stub `IChatClient` and a fake
