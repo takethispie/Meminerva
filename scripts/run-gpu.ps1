@@ -1,7 +1,11 @@
-# Runs the full summarisation of a repository on a local GPU, then closes the gaps.
+# Runs the full summarisation of an already-indexed repository on a local GPU, then closes the gaps.
 #
-#   .\scripts\run-genelife-gpu.ps1                       # bulk pass, then a gap-filling pass
-#   .\scripts\run-genelife-gpu.ps1 -Index "G:\dev\meminerva-genelife"
+#   .\scripts\run-gpu.ps1                                       # this repo's own index (.meminerva-gpu)
+#   .\scripts\run-gpu.ps1 -Index "G:\dev\meminerva-genelife"    # any other index
+#   .\scripts\run-gpu.ps1 -Index <dir> -SkipGapPass             # bulk pass only
+#
+# Index first if the directory has no graph.json yet:
+#   meminerva index <solution.sln> --out .meminerva-gpu
 #
 # Why two passes: the engine divides its unified KV cache between the requests that are in flight,
 # so a narrow context is fast but rejects the longest prompts (the densely-connected symbols whose
@@ -16,7 +20,7 @@
 
 [CmdletBinding()]
 param(
-    [string]$Index        = "G:\dev\meminerva-genelife",
+    [string]$Index        = "",
     [int]   $BulkContext  = 8192,
     [int]   $GapContext   = 32768,
     [int]   $Parallel     = 4,
@@ -31,6 +35,10 @@ param(
 $ErrorActionPreference = "Continue"
 $repo = Split-Path -Parent $PSScriptRoot
 Set-Location $repo
+
+# Default to this repository's own GPU index. Resolved here rather than in the parameter default, so
+# that a relative path is not resolved against whatever directory the caller happened to be in.
+if ([string]::IsNullOrWhiteSpace($Index)) { $Index = Join-Path $repo ".meminerva-gpu" }
 
 $lms = Join-Path $env:USERPROFILE ".lmstudio\bin\lms.exe"
 $cli = Join-Path $repo "src\Meminerva.Cli\bin\Debug\net10.0\Meminerva.Cli.dll"

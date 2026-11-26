@@ -9,10 +9,15 @@
 
 [CmdletBinding()]
 param(
-    [string]$Log = "G:\dev\meminerva-genelife\run.log",
+    [string]$Log = "",
     [switch]$Follow,
     [int]$EverySeconds = 15
 )
+
+# Default to this repository's own GPU run; pass -Log "D:\...\run.log" for another index.
+if ([string]::IsNullOrWhiteSpace($Log)) {
+    $Log = Join-Path (Split-Path -Parent $PSScriptRoot) ".meminerva-gpu\run.log"
+}
 
 function Show-Progress {
     if (-not (Test-Path $Log)) { Write-Host "No log at $Log"; return }
