@@ -16,7 +16,10 @@ public sealed class SummaryPipelineOptions
     public bool IncludeTypes { get; set; } = true;
     public bool IncludeRollups { get; set; } = true;
 
-    /// <summary>Regenerate everything, ignoring content hashes.</summary>
+    /// <summary>
+    /// Regenerate everything, ignoring content hashes. Also the explicit override for overwriting
+    /// summaries produced by a summariser whose output is not free to recompute.
+    /// </summary>
     public bool Force { get; set; }
 
     /// <summary>
@@ -70,6 +73,14 @@ public sealed class SummaryReport
 /// </summary>
 public sealed class SummaryPipeline
 {
+    /// <summary>
+    /// Producers whose output costs nothing to recompute, so overwriting theirs needs no
+    /// confirmation. Anything else - an LLM call, a human edit - represents work that cost
+    /// something and is protected behind <see cref="SummaryPipelineOptions.Force"/>.
+    /// </summary>
+    private static readonly HashSet<string> FreeProducers =
+        new(StringComparer.OrdinalIgnoreCase) { "deterministic", "rollup" };
+
     private readonly CodeGraph _graph;
     private readonly ISummarizer _summarizer;
     private readonly NeighborhoodBuilder _neighborhood;
@@ -101,6 +112,10 @@ public sealed class SummaryPipeline
         if (opts.IncludeTypes) targets.AddRange(_graph.NodesOfKind(NodeKind.Type));
         if (opts.MaxSymbols > 0 && targets.Count > opts.MaxSymbols)
             targets = targets.Take(opts.MaxSymbols).ToList();
+
+        // Refuse BEFORE making any calls: overwriting an LLM's (or a human's) summaries by running
+        // a cheaper summariser over them destroys work that cannot be regenerated for free.
+        GuardAgainstOverwritingCostlyWork(targets, opts);
 
         var processed = 0;
 
@@ -180,6 +195,36 @@ public sealed class SummaryPipeline
 
         report.Elapsed = sw.Elapsed;
         return report;
+    }
+
+    private void GuardAgainstOverwritingCostlyWork(IReadOnlyList<GraphNode> targets, SummaryPipelineOptions opts)
+    {
+        if (opts.Force) return;
+
+        var blocked = 0;
+        string? producer = null;
+
+        foreach (var node in targets)
+        {
+            foreach (var layer in opts.Layers)
+            {
+                if (!_graph.Summaries.TryGetValue($"{node.Id}::{layer}", out var existing)) continue;
+                if (existing.Model == _summarizer.Name) continue;        // same producer: fine
+                if (FreeProducers.Contains(existing.Model)) continue;    // free to recompute
+
+                blocked++;
+                producer ??= existing.Model;
+            }
+        }
+
+        if (blocked == 0) return;
+
+        var produces = _summarizer.Name;
+        throw new InvalidOperationException(
+            $"Refusing to overwrite {blocked} summar{(blocked == 1 ? "y" : "ies")} produced by '{producer}' " +
+            $"with output from '{produces}'.\n" +
+            $"  That work is not free to recompute. Pass --force if you really intend to replace it.\n" +
+            $"  To keep it, use the summariser that produced it (for example --llm).");
     }
 
     private void GenerateRollups(SummaryPipelineOptions opts, SummaryReport report)

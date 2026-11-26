@@ -122,8 +122,8 @@ try
             if (report.ReplacedFromDifferentProducer > 0)
             {
                 Console.Error.WriteLine(
-                    $"  warning: {report.ReplacedFromDifferentProducer} summaries written by a different summariser " +
-                    "were overwritten. If they came from --llm, do not run summarize without --llm on this index.");
+                    $"  note: {report.ReplacedFromDifferentProducer} summaries were replaced from another summariser " +
+                    "(allowed because --force was passed).");
             }
             Console.WriteLine($"Domain concepts: {graph.Concepts.Count}");
             foreach (var err in report.Errors.Take(5)) Console.WriteLine($"  ! {err}");

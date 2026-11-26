@@ -163,26 +163,53 @@ public class SummaryTests
     }
 
 
+    private const string PlaceOrder = "M:Shop.Orders.OrderService.PlaceOrder(System.Decimal)";
+
     [Fact]
-    public async Task Switching_summarizer_regenerates_instead_of_keeping_the_other_ones_output()
+    public async Task Same_summariser_resumes_without_regenerating()
     {
         var graph = Indexed();
         var llm = new SummaryPipeline(graph, new LlmSummarizer(new StubChatClient(), "stub"));
-        var first = await llm.RunAsync();
 
-        // Same summarizer: everything is already there, so nothing is regenerated.
+        var first = await llm.RunAsync();
         var resumed = await llm.RunAsync();
+
         Assert.True(first.Generated > 0);
         Assert.Equal(0, resumed.Generated);
+    }
 
-        // Different summarizer: the stored text came from a different producer, so it must be
-        // regenerated rather than left in place (and never silently mixed).
+    [Fact]
+    public async Task Overwriting_llm_summaries_with_a_free_summariser_is_blocked_until_forced()
+    {
+        var graph = Indexed();
+        await new SummaryPipeline(graph, new LlmSummarizer(new StubChatClient(), "stub")).RunAsync();
+        Assert.Equal("llm:stub", graph.Summaries[$"{PlaceOrder}::{SummaryLayer.Technical}"].Model);
+
         var deterministic = new SummaryPipeline(graph, new DeterministicSummarizer());
-        var switched = await deterministic.RunAsync();
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => deterministic.RunAsync());
 
-        Assert.True(switched.Generated > 0);
-        var id = "M:Shop.Orders.OrderService.PlaceOrder(System.Decimal)";
-        Assert.Equal("deterministic", graph.Summaries[$"{id}::{SummaryLayer.Technical}"].Model);
+        // The message must name the producer and the way out.
+        Assert.Contains("--force", error.Message);
+        Assert.Contains("llm:stub", error.Message);
+        // And nothing may have been overwritten.
+        Assert.Equal("llm:stub", graph.Summaries[$"{PlaceOrder}::{SummaryLayer.Technical}"].Model);
+
+        var forced = await deterministic.RunAsync(new SummaryPipelineOptions { Force = true });
+        Assert.True(forced.Generated > 0);
+        Assert.Equal("deterministic", graph.Summaries[$"{PlaceOrder}::{SummaryLayer.Technical}"].Model);
+    }
+
+    [Fact]
+    public async Task Upgrading_free_summaries_to_llm_needs_no_force()
+    {
+        var graph = Indexed();
+        await new SummaryPipeline(graph, new DeterministicSummarizer()).RunAsync();
+
+        // Deterministic output is free to recompute, so upgrading it is not destructive.
+        var upgraded = await new SummaryPipeline(graph, new LlmSummarizer(new StubChatClient(), "stub")).RunAsync();
+
+        Assert.True(upgraded.Generated > 0);
+        Assert.Equal("llm:stub", graph.Summaries[$"{PlaceOrder}::{SummaryLayer.Technical}"].Model);
     }
 
 }

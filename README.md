@@ -99,7 +99,7 @@ Each symbol gets descriptions at four abstraction levels, plus a synthesized rol
 | `Role` | cross-cutting role (entry point, data access, validation, ...) |
 | `Rollup` | type/namespace summary synthesized from children summaries |
 
-Three rules make this trustworthy rather than plausible-sounding fiction:
+Four rules make this trustworthy rather than plausible-sounding fiction:
 
 1. **Grounding.** The summarizer receives compiler-extracted facts plus the symbol's
    *neighborhood* (callers, callees, peers, base types) — never the isolated body. A
@@ -109,6 +109,12 @@ Three rules make this trustworthy rather than plausible-sounding fiction:
 3. **Invalidation.** Every summary records the owner's `SourceHash` and the
    `PromptVersion`. Source hashes fold in the call neighborhood, so changing a caller
    invalidates the callee's summary too. Re-runs only regenerate what changed.
+
+4. **Protection.** Output an LLM (or a human) produced is never overwritten by a cheaper
+   summariser without `--force`. Running `summarize` without `--llm` over an `--llm` index is
+   **refused outright** — that work is not free to recompute. Upgrading *free* output (the
+   deterministic summariser, rollups) to `--llm` needs no override, because there is nothing of
+   value to lose.
 
 That last point is what keeps this affordable and correct at repo scale.
 
