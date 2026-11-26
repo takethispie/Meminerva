@@ -16,9 +16,19 @@ public static class PromptBuilder
         "You are a senior C# engineer building a memory layer for a codebase. " +
         "You will be given compiler-extracted facts and the symbol's neighborhood. " +
         "Produce a precise description for the requested layer. " +
-        "Cite the id of every symbol you rely on in square brackets, e.g. [M:Ns.Type.Method]. " +
         "Never invent behavior that is not supported by the provided code or neighborhood. " +
         "If evidence is insufficient, say so explicitly.";
+
+    /// <summary>
+    /// Every layer instruction ends with this. A citation rule stated only in the system prompt as
+    /// prose gets ignored - field evidence showed 451 of 491 uncited summaries had ids available in
+    /// the prompt. An explicit "end with this line" directive is obeyed, which the Domain layer's
+    /// 'Concept:' line already demonstrated, so citations are asked for the same way.
+    /// </summary>
+    private const string EvidenceRule =
+        "End your answer with a line 'Evidence: [id], [id]' listing the id of every symbol you relied " +
+        "on, each in square brackets. If you relied on nothing beyond the target itself, use the " +
+        "target's own id.";
 
     public static string Build(SummaryRequest request)
     {
@@ -71,17 +81,45 @@ public static class PromptBuilder
     private static string LayerInstruction(SummaryLayer layer) => layer switch
     {
         SummaryLayer.Technical =>
-            "Describe the signature: inputs, outputs, throw/void behavior, and modifiers. Keep it factual.",
+            "Describe the signature: inputs, outputs, throw/void behavior, and modifiers. Keep it factual. " + EvidenceRule,
         SummaryLayer.Implementation =>
-            "Describe HOW it works: the algorithm, the calls it makes, and its dependencies. Do not describe business intent.",
+            "Describe HOW it works: the algorithm, the calls it makes, and its dependencies. Do not describe business intent. " + EvidenceRule,
         SummaryLayer.Domain =>
             "Describe WHAT business capability or domain concept this represents, using the neighborhood. " +
-            "End with a single line 'Concept: <name>' naming the domain concept.",
+            "Finish with these two lines, in this order:" + Environment.NewLine +
+            "Evidence: [id], [id]" + Environment.NewLine +
+            "Concept: <name>" + Environment.NewLine +
+            "Evidence lists, in square brackets, the id of every symbol you relied on - use the target's " +
+            "own id if you relied on nothing else. Concept names the domain concept.",
         SummaryLayer.Role =>
-            "Classify its cross-cutting role (e.g. entry point, data access, validation, orchestration, construction) with justification.",
-        _ => "Summarize the symbol.",
+            "Classify its cross-cutting role (e.g. entry point, data access, validation, orchestration, construction) with justification. " + EvidenceRule,
+        _ => "Summarize the symbol. " + EvidenceRule,
     };
 
-    public static List<string> ExtractCitations(string text) =>
-        Citation.Matches(text).Select(m => m.Groups[1].Value.Trim()).Distinct().ToList();
+    private static readonly Regex EvidenceLine =
+        new(@"(?im)^\s*Evidence\s*:\s*(.+)$", RegexOptions.Compiled);
+
+    /// <summary>
+    /// Ids the model said it relied on. The dedicated 'Evidence:' line is authoritative when it is
+    /// present and usable; the broad bracket scan stays as a fallback for responses that only cite
+    /// inline, so nothing that used to be captured is lost.
+    /// </summary>
+    public static List<string> ExtractCitations(string text)
+    {
+        var evidence = EvidenceLine.Match(text);
+        if (evidence.Success)
+        {
+            var declared = Ids(evidence.Groups[1].Value);
+            if (declared.Count > 0) return declared;
+        }
+
+        return Ids(text);
+    }
+
+    private static List<string> Ids(string text) =>
+        Citation.Matches(text)
+            .Select(m => m.Groups[1].Value.Trim())
+            .Where(id => id.Length > 0)
+            .Distinct()
+            .ToList();
 }

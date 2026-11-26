@@ -104,11 +104,16 @@ Four rules make this trustworthy rather than plausible-sounding fiction:
 1. **Grounding.** The summarizer receives compiler-extracted facts plus the symbol's
    *neighborhood* (callers, callees, peers, base types) — never the isolated body. A
    function's domain meaning usually lives in its neighbors, not its own source.
-2. **Citation.** `PromptBuilder` requires the model to cite symbol ids and forbids inventing
-   behavior; citations are stored on the `SummaryNode`.
-3. **Invalidation.** Every summary records the owner's `SourceHash` and the
-   `PromptVersion`. Source hashes fold in the call neighborhood, so changing a caller
-   invalidates the callee's summary too. Re-runs only regenerate what changed.
+2. **Citation.** Every layer instruction ends with a concrete `Evidence: [id], [id]` line and the
+   ids are parsed from it onto the `SummaryNode`. Stating the rule only in the system prompt as
+   prose did not work: 451 of 491 uncited summaries had citable ids right there in the prompt, while
+   the Domain layer's explicit `Concept:` line was obeyed reliably. Requirements given an explicit
+   closing line are followed; general prose rules are not.
+3. **Invalidation.** Every summary records the owner's `SourceHash` and the `PromptVersion`.
+   Source hashes fold in the call neighborhood, so changing a caller invalidates the callee's
+   summary too. Re-runs only regenerate what changed — *including rollups*, which track the prompt
+   version as well, because they are synthesized from member summaries rather than from the type's
+   own source.
 
 4. **Protection.** Output an LLM (or a human) produced is never overwritten by a cheaper
    summariser without `--force`. Running `summarize` without `--llm` over an `--llm` index is

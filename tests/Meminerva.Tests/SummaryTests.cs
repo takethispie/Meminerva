@@ -266,6 +266,81 @@ public class SummaryTests
         Assert.Equal(1, probe.MaxObserved);
     }
 
+    [Theory]
+    [InlineData(SummaryLayer.Technical)]
+    [InlineData(SummaryLayer.Implementation)]
+    [InlineData(SummaryLayer.Domain)]
+    [InlineData(SummaryLayer.Role)]
+    public async Task Every_layer_prompt_asks_for_a_closing_evidence_line(SummaryLayer layer)
+    {
+        var graph = Indexed();
+        var client = new StubChatClient();
+
+        await new SummaryPipeline(graph, new LlmSummarizer(client, "stub"))
+            .RunAsync(new SummaryPipelineOptions { Layers = new[] { layer } });
+
+        Assert.NotEmpty(client.Requests);
+
+        // The directive must reach the model for every layer, not just Domain.
+        foreach (var request in client.Requests)
+        {
+            var sent = string.Concat(request.Select(m => m.Text ?? ""));
+            Assert.Contains("Evidence:", sent);
+            Assert.Contains("square brackets", sent);
+        }
+    }
+
+    [Fact]
+    public async Task The_evidence_line_becomes_the_stored_citations()
+    {
+        var graph = Indexed();
+        var client = new StubChatClient(
+            "Charges the customer, then notifies them.\n" +
+            "Evidence: [M:Shop.Orders.OrderService.Charge(System.Decimal)], [M:Shop.Orders.INotifier]");
+
+        await new SummaryPipeline(graph, new LlmSummarizer(client, "stub")).RunAsync();
+
+        var summary = graph.Summaries[$"{PlaceOrder}::{SummaryLayer.Technical}"];
+        Assert.Equal(
+            new[] { "M:Shop.Orders.OrderService.Charge(System.Decimal)", "M:Shop.Orders.INotifier" },
+            summary.CitedSymbols);
+    }
+
+    [Fact]
+    public void Citations_fall_back_to_inline_brackets_when_there_is_no_evidence_line()
+    {
+        Assert.Equal(
+            new[] { "M:A.B.C()", "P:A.B.D" },
+            PromptBuilder.ExtractCitations("Uses [M:A.B.C()] and [P:A.B.D] throughout."));
+    }
+
+    [Fact]
+    public void The_evidence_line_wins_over_stray_brackets_in_the_prose()
+    {
+        // Without this, prose like [see below] would be recorded as a cited symbol.
+        var text = "The value [see below] is used for indexing.\nEvidence: [M:A.B.C()]";
+        Assert.Equal(new[] { "M:A.B.C()" }, PromptBuilder.ExtractCitations(text));
+    }
+
+    [Fact]
+    public async Task Rollups_are_rebuilt_when_the_prompt_version_changes()
+    {
+        var graph = Indexed();
+        await new SummaryPipeline(graph, new DeterministicSummarizer()).RunAsync();
+        Assert.Contains(graph.Summaries.Keys, k => k.EndsWith("::Rollup", StringComparison.Ordinal));
+
+        // Unchanged: nothing to do.
+        var unchanged = await new SummaryPipeline(graph, new DeterministicSummarizer()).RunAsync();
+        Assert.Equal(0, unchanged.RollupsGenerated);
+
+        // A prompt change rewrites the members the rollups are built from, so they must be rebuilt
+        // too - otherwise they describe text that no longer exists.
+        var bumped = await new SummaryPipeline(graph, new DeterministicSummarizer())
+            .RunAsync(new SummaryPipelineOptions { PromptVersion = "v-next" });
+
+        Assert.True(bumped.RollupsGenerated > 0, "rollups were left stale after a prompt version change");
+    }
+
     /// <summary>Counts requests and the texts each carried, so batching is observable.</summary>
     private sealed class CountingEmbeddingProvider : IEmbeddingProvider
     {

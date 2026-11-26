@@ -8,7 +8,7 @@ namespace Meminerva.Memory;
 public sealed class SummaryPipelineOptions
 {
     // Bump whenever the prompt/grounding changes so existing summaries are seen as stale.
-    public string PromptVersion { get; set; } = "v2";
+    public string PromptVersion { get; set; } = "v3";
     public IReadOnlyList<SummaryLayer> Layers { get; set; } = new[]
     {
         SummaryLayer.Technical, SummaryLayer.Implementation, SummaryLayer.Domain, SummaryLayer.Role,
@@ -86,8 +86,10 @@ public sealed class SummaryPipeline
     /// confirmation. Anything else - an LLM call, a human edit - represents work that cost
     /// something and is protected behind <see cref="SummaryPipelineOptions.Force"/>.
     /// </summary>
+    private const string RollupModel = "rollup";
+
     private static readonly HashSet<string> FreeProducers =
-        new(StringComparer.OrdinalIgnoreCase) { "deterministic", "rollup" };
+        new(StringComparer.OrdinalIgnoreCase) { "deterministic", RollupModel };
 
     private readonly CodeGraph _graph;
     private readonly ISummarizer _summarizer;
@@ -315,9 +317,15 @@ public sealed class SummaryPipeline
                 .ToList();
 
             var key = $"{type.Id}::{SummaryLayer.Rollup}";
+            // The prompt version matters as much as the source hash here: a rollup is synthesized
+            // from its members' summaries, so a prompt change rewrites every member while the
+            // type's own source is untouched. Without this check the rollups silently stay at the
+            // old version and describe text that no longer exists.
             if (!opts.Force
                 && _graph.Summaries.TryGetValue(key, out var existing)
-                && existing.SourceHash == (type.SourceHash ?? ""))
+                && existing.SourceHash == (type.SourceHash ?? "")
+                && existing.PromptVersion == opts.PromptVersion
+                && existing.Model == RollupModel)
             {
                 continue;
             }
@@ -335,7 +343,7 @@ public sealed class SummaryPipeline
                 OwnerId = type.Id,
                 Layer = SummaryLayer.Rollup,
                 Text = text,
-                Model = "rollup",
+                Model = RollupModel,
                 PromptVersion = opts.PromptVersion,
                 SourceHash = type.SourceHash ?? "",
                 GeneratedAt = DateTimeOffset.UtcNow,
