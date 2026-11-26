@@ -14,6 +14,17 @@ public static class TestCompilation
             new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
 
     /// <summary>
+    /// A console compilation, which is the only output kind that may carry top-level statements, so
+    /// the synthesized entry point can be exercised from a test.
+    /// </summary>
+    public static CSharpCompilation CreateConsole(string source) =>
+        CSharpCompilation.Create(
+            "TopLevelSample",
+            new[] { CSharpSyntaxTree.ParseText(source, path: "Program.cs", options: default) },
+            References(),
+            new CSharpCompilationOptions(OutputKind.ConsoleApplication));
+
+    /// <summary>
     /// Compiles several named files, so file-scoped (incremental) indexing can be exercised:
     /// without a path on the syntax tree there is nothing to match against a changed-file set.
     /// </summary>

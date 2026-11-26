@@ -1,0 +1,114 @@
+using Meminerva.Core.Model;
+using Meminerva.Indexing;
+using Meminerva.Tests.Fixtures;
+using System.Linq;
+using Xunit;
+
+namespace Meminerva.Tests;
+
+/// <summary>
+/// Facts that only exist because the indexed language is C#: the synthesized entry point of a file
+/// with top-level statements, and where an edge's source goes when the code that makes the call is
+/// not itself an indexed symbol.
+/// </summary>
+public class CSharpSpecificTests
+{
+    /// <summary>
+    /// One file exercising every shape whose enclosing symbol used to have no node: top-level
+    /// statements, a lambda, a local function inside them, and a property getter.
+    /// </summary>
+    private const string TopLevelProgram = """
+        var service = new Service();
+        service.Run(1);
+        service.Handler = () => service.Run(2);
+        Helper(3);
+        static void Helper(int n) { new Service().Run(n); }
+
+        public sealed class Service
+        {
+            public System.Action? Handler { get; set; }
+            public int Value => Compute();
+            private static int Compute() => 7;
+            public void Run(int value) => Handler?.Invoke();
+        }
+        """;
+
+    private static CodeGraph Index() =>
+        new RoslynCodeIndexer().IndexCompilation(TestCompilation.CreateConsole(TopLevelProgram), "TopLevelSample");
+
+    private static GraphNode Node(CodeGraph graph, string name, NodeKind kind) =>
+        graph.Nodes.Values.Single(n => n.Name == name && n.Kind == kind);
+
+    [Fact]
+    public void Top_level_statements_expose_their_entry_point()
+    {
+        var graph = Index();
+
+        var entry = graph.Nodes.Values.Single(n => n.Metadata.GetValueOrDefault("syntheticName") == "<Main>$");
+
+        // Named for a reader, not for the compiler, and flagged so the summarizer can say what it is.
+        Assert.Equal("Main", entry.Name);
+        Assert.Equal(NodeKind.Member, entry.Kind);
+        Assert.Equal("True", entry.Metadata["topLevelStatements"]);
+        Assert.Equal("True", entry.Metadata["synthetic"]);
+
+        // The type that holds the whole program is no longer memberless.
+        var program = Node(graph, "Program", NodeKind.Type);
+        Assert.Equal("True", program.Metadata["topLevelStatements"]);
+        Assert.Contains(graph.Outgoing(program.Id, EdgeKind.Contains), e => e.TargetId == entry.Id);
+    }
+
+    [Fact]
+    public void Calls_made_at_the_top_level_are_attributed_to_the_entry_point()
+    {
+        var graph = Index();
+        var entry = graph.Nodes.Values.Single(n => n.Metadata.GetValueOrDefault("syntheticName") == "<Main>$");
+        var run = Node(graph, "Run", NodeKind.Member);
+
+        Assert.Contains(graph.Outgoing(entry.Id, EdgeKind.Calls), e => e.TargetId == run.Id);
+    }
+
+    [Fact]
+    public void A_lambda_and_a_local_function_attribute_to_what_contains_them()
+    {
+        var graph = Index();
+        var entry = graph.Nodes.Values.Single(n => n.Metadata.GetValueOrDefault("syntheticName") == "<Main>$");
+
+        // Both the lambda (`() => service.Run(2)`) and Helper's body call Run; neither the lambda nor
+        // the local function is an indexed symbol, so both have to resolve upwards to the top level.
+        var callers = graph.Incoming(Node(graph, "Run", NodeKind.Member).Id, EdgeKind.Calls)
+            .Select(e => e.SourceId).Distinct().ToList();
+
+        Assert.Contains(entry.Id, callers);
+        Assert.All(callers, id => Assert.NotNull(graph.Node(id)));
+    }
+
+    [Fact]
+    public void A_property_getter_attributes_to_the_property()
+    {
+        var graph = Index();
+        var value = Node(graph, "Value", NodeKind.Member);
+
+        // `public int Value => Compute();` - the getter accessor is not indexed, the property is.
+        var compute = Node(graph, "Compute", NodeKind.Member);
+        var from   = graph.Outgoing(value.Id, EdgeKind.Calls).Select(e => e.TargetId).ToList();
+        var into   = graph.Incoming(compute.Id, EdgeKind.Calls).Select(e => e.SourceId).ToList();
+        Assert.True(from.Contains(compute.Id),
+            $"outgoing from {value.Id} = [{string.Join(" | ", from)}]; incoming to {compute.Id} = [{string.Join(" | ", into)}]");
+    }
+
+    [Fact]
+    public void No_edge_source_is_missing_from_the_graph()
+    {
+        // The invariant the entry-point fix restores: an edge from an id with no node is unusable by
+        // every query the layer offers, whatever the query asks. 40% of the edges on this repository
+        // were in that state.
+        var graph = Index();
+
+        var orphans = graph.Edges
+            .Where(e => graph.Node(e.SourceId) is null)
+            .Select(e => e.SourceId).Distinct().ToList();
+
+        Assert.Empty(orphans);
+    }
+}

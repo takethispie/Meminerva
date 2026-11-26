@@ -305,6 +305,8 @@ public sealed class RoslynCodeIndexer : ICodeIndexer
         node.Metadata["isStatic"] = type.IsStatic.ToString();
         node.Metadata["isSealed"] = type.IsSealed.ToString();
         node.Metadata["arity"] = type.Arity.ToString();
+        if (type.GetMembers().Any(IsTopLevelEntryPoint))
+            node.Metadata["topLevelStatements"] = "True";
 
         graph.AddNode(node);
         graph.AddEdge(new GraphEdge { SourceId = parentId, TargetId = id, Kind = EdgeKind.Contains });
@@ -327,6 +329,12 @@ public sealed class RoslynCodeIndexer : ICodeIndexer
 
     private static void VisitMember(CodeGraph graph, ISymbol member, string typeId, IndexingOptions options, IReadOnlySet<string>? changed = null)
     {
+        // The synthesized entry point of a file with top-level statements is implicitly declared,
+        // private AND named "<Main>$", so every filter below would drop it. Dropping it left the type
+        // holding a program's entire wiring with zero members - and every call made at the top level as
+        // an edge from an id with no node, which no query can follow.
+        var isEntryPoint = IsTopLevelEntryPoint(member);
+
         if (member.IsImplicitlyDeclared) return;
         if (member is INamedTypeSymbol) return;
         if (member is IMethodSymbol
@@ -336,7 +344,7 @@ public sealed class RoslynCodeIndexer : ICodeIndexer
             }) return;
         if (member.Kind is not (SymbolKind.Method or SymbolKind.Property or SymbolKind.Field or SymbolKind.Event)) return;
         if (!options.IncludePrivateMembers && member.DeclaredAccessibility == Accessibility.Private) return;
-        if (member.Name.StartsWith("<")) return; // compiler-generated backing members
+        if (member.Name.StartsWith("<") && !isEntryPoint) return; // compiler-generated backing members
         if (!InChangedFiles(member, changed)) return;
 
         var id = SymbolIdFactory.For(member);
@@ -344,7 +352,7 @@ public sealed class RoslynCodeIndexer : ICodeIndexer
         {
             Id = id,
             Kind = NodeKind.Member,
-            Name = member.Name,
+            Name = isEntryPoint ? "Main" : member.Name,
             FullName = member.ToDisplayString(SymbolDisplayFormat.CSharpErrorMessageFormat),
             Signature = Signature(member),
             Namespace = member.ContainingNamespace?.IsGlobalNamespace == true ? null : member.ContainingNamespace?.ToDisplayString(),
@@ -356,6 +364,12 @@ public sealed class RoslynCodeIndexer : ICodeIndexer
         };
         node.Metadata["memberKind"] = member.Kind.ToString();
         node.Metadata["accessibility"] = member.DeclaredAccessibility.ToString();
+        if (isEntryPoint)
+        {
+            node.Metadata["topLevelStatements"] = "True";
+            node.Metadata["synthetic"] = "True";
+            node.Metadata["syntheticName"] = member.Name;
+        }
         if (member is IMethodSymbol m)
         {
             node.Metadata["isStatic"] = m.IsStatic.ToString();
@@ -461,6 +475,13 @@ public sealed class RoslynCodeIndexer : ICodeIndexer
         }
     }
 
+    /// <summary>
+    /// The synthesized entry point Roslyn creates for a file with top-level statements. It is the only
+    /// member that is implicitly declared, private and named "&lt;Main&gt;$" all at once, so the name
+    /// identifies it by itself.
+    /// </summary>
+    private static bool IsTopLevelEntryPoint(ISymbol symbol) => symbol is IMethodSymbol { Name: "<Main>$" };
+
     private static string? FirstFile(ISymbol symbol) =>
         symbol.Locations.Where(l => l.IsInSource).Select(l => l.SourceTree?.FilePath).FirstOrDefault();
 
@@ -546,13 +567,38 @@ public sealed class RoslynCodeIndexer : ICodeIndexer
         }
 
         /// <summary>
+        /// The nearest enclosing symbol that is actually in the graph. A call inside a lambda, a local
+        /// function or a property accessor is attributed to whatever contains it, and top-level
+        /// statements to the synthesized entry point. Resolving to the immediate enclosing symbol
+        /// instead produced edges whose source id had no node - 40% of them on this repository - and no
+        /// query, however it was written, could ever follow those.
+        /// </summary>
+        private ISymbol? EnclosingIndexedSymbol(int position)
+        {
+            for (var symbol = _model.GetEnclosingSymbol(position); symbol is not null; symbol = EnclosingParent(symbol))
+            {
+                if (_graph.Node(SymbolIdFactory.For(symbol)) is not null) return symbol;
+            }
+            return null;
+        }
+
+        /// <summary>
+        /// The next symbol up from an enclosing one. Normally that is ContainingSymbol, but a property
+        /// accessor is the exception: Roslyn places it under its TYPE, not under its property, so a
+        /// call inside a getter would attribute to the whole class. AssociatedSymbol is the way back
+        /// to the property the accessor belongs to.
+        /// </summary>
+        private static ISymbol? EnclosingParent(ISymbol symbol) =>
+            symbol is IMethodSymbol { AssociatedSymbol: { } owner } ? owner : symbol.ContainingSymbol;
+
+        /// <summary>
         /// Records a non-call reference (field/property/event read or write, method group).
         /// Only indexed targets are recorded, so the graph never fills up with framework members;
         /// the graph-level dedupe collapses repeated uses into one edge per (source, target).
         /// </summary>
         private void AddReferenceEdge(SyntaxNode node)
         {
-            var enclosing = _model.GetEnclosingSymbol(node.SpanStart);
+            var enclosing = EnclosingIndexedSymbol(node.SpanStart);
             if (enclosing is null) return;
 
             var target = _model.GetSymbolInfo(node).Symbol;
@@ -581,7 +627,7 @@ public sealed class RoslynCodeIndexer : ICodeIndexer
 
         private void AddCallEdge(SyntaxNode node)
         {
-            var enclosing = _model.GetEnclosingSymbol(node.SpanStart);
+            var enclosing = EnclosingIndexedSymbol(node.SpanStart);
             if (enclosing is null) return;
 
             var info = _model.GetSymbolInfo(node);
