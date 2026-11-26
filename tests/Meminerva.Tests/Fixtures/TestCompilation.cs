@@ -14,6 +14,18 @@ public static class TestCompilation
             new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
 
     /// <summary>
+    /// A compilation with the nullable context switched on or off, which is what decides whether an
+    /// annotation is reported as Annotated or as oblivious (None).
+    /// </summary>
+    public static CSharpCompilation CreateNullable(string source, bool enabled = true) =>
+        CSharpCompilation.Create(
+            "NullableSample",
+            new[] { CSharpSyntaxTree.ParseText(source, path: "Nullable.cs") },
+            References(),
+            new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary)
+                .WithNullableContextOptions(enabled ? NullableContextOptions.Enable : NullableContextOptions.Disable));
+
+    /// <summary>
     /// A console compilation, which is the only output kind that may carry top-level statements, so
     /// the synthesized entry point can be exercised from a test.
     /// </summary>

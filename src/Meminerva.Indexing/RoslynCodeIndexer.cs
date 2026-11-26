@@ -241,7 +241,17 @@ public sealed class RoslynCodeIndexer : ICodeIndexer
         var assemblyId = SymbolIds.Assembly(projectName);
         var projectId = SymbolIds.Project(projectName);
         graph.AddNode(new GraphNode { Id = assemblyId, Kind = NodeKind.Assembly, Name = projectName, FullName = compilation.AssemblyName ?? projectName });
-        graph.AddNode(new GraphNode { Id = projectId, Kind = NodeKind.Project, Name = projectName, FullName = compilation.AssemblyName ?? projectName, AssemblyName = compilation.AssemblyName });
+        graph.AddNode(new GraphNode
+        {
+            Id = projectId,
+            Kind = NodeKind.Project,
+            Name = projectName,
+            FullName = compilation.AssemblyName ?? projectName,
+            AssemblyName = compilation.AssemblyName,
+            // Taken from the compilation rather than parsed out of the .csproj: this is the context the
+            // compiler used, including anything an MSBuild property set along the way.
+            Metadata = { ["nullableContext"] = compilation.Options.NullableContextOptions.ToString() },
+        });
         graph.AddEdge(new GraphEdge { SourceId = assemblyId, TargetId = projectId, Kind = EdgeKind.Contains });
 
         var global = compilation.Assembly.GlobalNamespace;
@@ -370,6 +380,8 @@ public sealed class RoslynCodeIndexer : ICodeIndexer
             node.Metadata["synthetic"] = "True";
             node.Metadata["syntheticName"] = member.Name;
         }
+        if (member is IMethodSymbol { ReturnsVoid: false } or IPropertySymbol or IFieldSymbol or IEventSymbol)
+            node.Metadata["nullableReturn"] = Nullability(member);
         if (member is IMethodSymbol m)
         {
             node.Metadata["isStatic"] = m.IsStatic.ToString();
@@ -413,6 +425,7 @@ public sealed class RoslynCodeIndexer : ICodeIndexer
                         DeclaringTypeId = typeId,
                         SourceFile = FirstFile(method),
                         Line = FirstLine(method),
+                        Metadata = { ["nullable"] = p.Type.NullableAnnotation.ToString() },
                     });
                     graph.AddEdge(new GraphEdge { SourceId = id, TargetId = pid, Kind = EdgeKind.HasParameter });
                     graph.AddEdge(new GraphEdge { SourceId = id, TargetId = SymbolIdFactory.For(p.Type), Kind = EdgeKind.UsesType });
@@ -461,7 +474,13 @@ public sealed class RoslynCodeIndexer : ICodeIndexer
                 .Select(e => e.SourceId).Distinct().OrderBy(x => x);
             var outRefs = graph.Outgoing(node.Id, EdgeKind.Calls).Concat(graph.Outgoing(node.Id, EdgeKind.References))
                 .Select(e => e.TargetId).Distinct().OrderBy(x => x);
-            node.SourceHash = Hashing.Stable($"{bodyHash}|in:{string.Join(",", inRefs)}|out:{string.Join(",", outRefs)}");
+            // Nullability is not in the node id: "string" and "string?" both resolve to T:System.String,
+            // so the id, the edge set and the body were all identical and a summary survived a change to
+            // what the member accepts or returns. Fold the annotations in.
+            var nullable = string.Join(",", graph.Outgoing(node.Id, EdgeKind.HasParameter)
+                .Select(e => graph.Node(e.TargetId)?.GetMeta("nullable") ?? ""));
+            node.SourceHash = Hashing.Stable(
+                $"{bodyHash}|in:{string.Join(",", inRefs)}|out:{string.Join(",", outRefs)}|null:{node.GetMeta("nullableReturn")}({nullable})");
         }
 
         foreach (var type in graph.NodesOfKind(NodeKind.Type).ToList())
@@ -481,6 +500,22 @@ public sealed class RoslynCodeIndexer : ICodeIndexer
     /// identifies it by itself.
     /// </summary>
     private static bool IsTopLevelEntryPoint(ISymbol symbol) => symbol is IMethodSymbol { Name: "<Main>$" };
+
+    /// <summary>
+    /// The C# nullability annotation of what a member hands back or holds: "Annotated" for a "?",
+    /// "NotAnnotated" for its absence, and "None" when the nullable context is off and the compiler is
+    /// oblivious. The three are worth keeping apart: only the compiler can tell "declared non-null"
+    /// from "this project never opted in", and a reader that conflates them reads an absent "?" as a
+    /// promise that was never made.
+    /// </summary>
+    private static string Nullability(ISymbol member) => member switch
+    {
+        IMethodSymbol m => m.ReturnNullableAnnotation.ToString(),
+        IPropertySymbol p => p.Type.NullableAnnotation.ToString(),
+        IFieldSymbol f => f.Type.NullableAnnotation.ToString(),
+        IEventSymbol e => e.Type.NullableAnnotation.ToString(),
+        _ => NullableAnnotation.None.ToString(),
+    };
 
     private static string? FirstFile(ISymbol symbol) =>
         symbol.Locations.Where(l => l.IsInSource).Select(l => l.SourceTree?.FilePath).FirstOrDefault();

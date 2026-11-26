@@ -97,6 +97,69 @@ public class CSharpSpecificTests
             $"outgoing from {value.Id} = [{string.Join(" | ", from)}]; incoming to {compute.Id} = [{string.Join(" | ", into)}]");
     }
 
+    private static CodeGraph IndexNullable(string member, bool enabled = true) =>
+        new RoslynCodeIndexer().IndexCompilation(
+            TestCompilation.CreateNullable($"public sealed class Cart {{ {member} }}", enabled), "NullableSample");
+
+    [Theory]
+    [InlineData("Find", "public string? Find() => null;", "Annotated")]
+    [InlineData("Find", "public string Find() => \"\";", "NotAnnotated")]
+    [InlineData("Nick", "public string? Nick { get; set; }", "Annotated")]
+    [InlineData("Tags", "public string[] Tags = System.Array.Empty<string>();", "NotAnnotated")]
+    [InlineData("Changed", "public event System.Action? Changed;", "Annotated")]
+    public void A_member_declares_the_nullability_of_what_it_returns_or_holds(string name, string member, string expected)
+    {
+        var graph = IndexNullable(member);
+
+        Assert.Equal(expected, Node(graph, name, NodeKind.Member).Metadata["nullableReturn"]);
+    }
+
+    [Fact]
+    public void Without_the_nullable_context_the_project_records_that()
+    {
+        var graph = IndexNullable("public string Find() => \"\";", enabled: false);
+
+        // Roslyn says NotAnnotated either way, so the member alone cannot separate "declared non-null"
+        // from "this project never opted in" - which is exactly why the project records the context the
+        // compiler actually used.
+        // None is not "non-null": it says the compiler was oblivious, so an absent "?" promised nothing.
+        Assert.Equal("Disable", graph.NodesOfKind(NodeKind.Project).Single().Metadata["nullableContext"]);
+        Assert.Equal("None", Node(graph, "Find", NodeKind.Member).Metadata["nullableReturn"]);
+    }
+
+    [Fact]
+    public void A_parameter_carries_its_own_nullability()
+    {
+        var graph = IndexNullable("public void Add(string? note, string id) { }");
+        var add = Node(graph, "Add", NodeKind.Member);
+
+        var parameters = graph.Outgoing(add.Id, EdgeKind.HasParameter)
+            .Select(e => graph.Node(e.TargetId)!)
+            .ToDictionary(n => n.Name, n => n.Metadata["nullable"]);
+
+        Assert.Equal("Annotated", parameters["note"]);
+        Assert.Equal("NotAnnotated", parameters["id"]);
+    }
+
+    [Fact]
+    public void The_project_records_the_nullable_context_the_compiler_used()
+    {
+        var graph = IndexNullable("public string Find() => \"\";");
+
+        Assert.Equal("Enable", graph.NodesOfKind(NodeKind.Project).Single().Metadata["nullableContext"]);
+    }
+
+    [Fact]
+    public void Changing_an_annotation_invalidates_the_summary()
+    {
+        // The bug: "string" and "string?" both resolve to T:System.String, so the node id, the edge set
+        // and the body were identical and a stored summary survived a change to the member's contract.
+        var before = Node(IndexNullable("public string Find() => null;"), "Find", NodeKind.Member);
+        var after = Node(IndexNullable("public string? Find() => null;"), "Find", NodeKind.Member);
+
+        Assert.NotEqual(before.SourceHash, after.SourceHash);
+    }
+
     [Fact]
     public void No_edge_source_is_missing_from_the_graph()
     {
