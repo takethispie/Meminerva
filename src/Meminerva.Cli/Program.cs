@@ -21,6 +21,7 @@ var incremental = false;
 var useLlm = false;
 var symbolLimit = 0;
 var concurrency = 0;
+var promptVersionFilter = "";
 var positionals = new List<string>();
 
 for (int i = 1; i < args.Length; i++)
@@ -33,6 +34,7 @@ for (int i = 1; i < args.Length; i++)
         case "--llm": useLlm = true; break;
         case "--limit": symbolLimit = int.Parse(args[++i]); break;
         case "--concurrency": concurrency = int.Parse(args[++i]); break;
+        case "--prompt-version": promptVersionFilter = args[++i]; break;
         default:
             if (!args[i].StartsWith("--")) positionals.Add(args[i]);
             break;
@@ -247,6 +249,32 @@ try
             break;
         }
 
+        case "citations":
+        {
+            var graph = await RequireGraph(store, graphPath);
+            var grounding = GroundingReport.Build(
+                graph, promptVersionFilter.Length > 0 ? promptVersionFilter : null);
+
+            Console.WriteLine($"Grounding coverage: {Path.GetFullPath(graphPath)}"
+                              + (promptVersionFilter.Length > 0 ? $"  [prompt version {promptVersionFilter}]" : ""));
+            Console.WriteLine();
+            Console.WriteLine(string.Format("  {0,-14}{1,10}{2,8}{3,10}{4,13}",
+                "layer", "summaries", "cited", "coverage", "recoverable"));
+            foreach (var row in grounding.Rows)
+            {
+                Console.WriteLine(string.Format("  {0,-14}{1,10}{2,8}{3,9:P0}{4,13}",
+                    row.Layer, row.Summaries, row.Cited, row.Coverage, row.UncitedWithEvidence));
+            }
+            Console.WriteLine(string.Format("  {0,-14}{1,10}{2,8}{3,9:P0}{4,13}",
+                "TOTAL", grounding.Summaries, grounding.Cited, grounding.Coverage, grounding.Fixable));
+            Console.WriteLine();
+            Console.WriteLine($"  Model-written summaries only; the deterministic summarizer and rollups are not scored.");
+            Console.WriteLine($"  recoverable = uncited even though the prompt contained a citable id " +
+                              $"({grounding.Fixable} of {grounding.Summaries - grounding.Cited} uncited).");
+            Console.WriteLine($"  The other {grounding.Unfixable} had no neighborhood ids to cite at all.");
+            break;
+        }
+
         case "provider":
         {
             var settings = ProviderFactory.FromEnvironment();
@@ -336,6 +364,9 @@ meminerva - a code knowledge-graph memory layer for C#
   meminerva neighborhood <symbolId>   Structural context of a symbol
   meminerva concepts                  List extracted domain concepts
   meminerva stats                     Graph statistics
+  meminerva citations [--prompt-version v3]
+                                      Grounding coverage: how many summaries cite evidence
+                                      --prompt-version V scores only summaries at that version
   meminerva provider                  Show the resolved --llm provider config (no secrets)
 
   --out <dir>   Artifact directory (default: .meminerva)

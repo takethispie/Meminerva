@@ -341,6 +341,74 @@ public class SummaryTests
         Assert.True(bumped.RollupsGenerated > 0, "rollups were left stale after a prompt version change");
     }
 
+    [Fact]
+    public async Task Grounding_report_ignores_producers_that_are_not_supposed_to_cite()
+    {
+        var graph = Indexed();
+        await new SummaryPipeline(graph, new DeterministicSummarizer()).RunAsync();
+
+        // The deterministic summarizer fills CitedSymbols structurally and rollups carry none, so
+        // scoring either would make coverage mean nothing.
+        Assert.Equal(0, GroundingReport.Build(graph).Summaries);
+    }
+
+    [Fact]
+    public async Task Grounding_report_splits_uncited_into_recoverable_and_hopeless()
+    {
+        var graph = Indexed();
+        await new SummaryPipeline(graph, new LlmSummarizer(new StubChatClient(), "stub")).RunAsync();
+
+        var report = GroundingReport.Build(graph);
+        var written = graph.Summaries.Values.Where(s => s.Model.StartsWith("llm")).ToList();
+
+        Assert.Equal(written.Count, report.Summaries);
+        Assert.Equal(written.Count(s => s.CitedSymbols.Count > 0), report.Cited);
+        Assert.Equal(report.Summaries, report.Cited + report.Fixable + report.Unfixable);
+    }
+
+    [Fact]
+    public async Task Grounding_report_can_score_a_single_prompt_version()
+    {
+        var graph = Indexed();
+        await new SummaryPipeline(graph, new LlmSummarizer(new StubChatClient(), "stub"))
+            .RunAsync(new SummaryPipelineOptions { PromptVersion = "v-old" });
+
+        Assert.True(GroundingReport.Build(graph).Summaries > 0);
+        // A version nothing was written at scores nothing, rather than reporting the corpus average.
+        Assert.Equal(0, GroundingReport.Build(graph, "v-new").Summaries);
+        Assert.Equal(GroundingReport.Build(graph).Summaries, GroundingReport.Build(graph, "v-old").Summaries);
+    }
+
+    [Fact]
+    public async Task Grounding_report_classifies_an_uncited_reply_as_recoverable()
+    {
+        var graph = Indexed();
+        // A reply carrying no citations at all: the report must say whether those gaps were
+        // recoverable, not merely how many there were.
+        await new SummaryPipeline(graph, new LlmSummarizer(new StubChatClient("Describes the symbol."), "stub"))
+            .RunAsync();
+
+        var report = GroundingReport.Build(graph);
+
+        Assert.True(report.Summaries > 0);
+        Assert.Equal(0, report.Cited);
+        Assert.True(report.Fixable > 0, "most summaries had ids in their prompt, so the gap is recoverable");
+        Assert.Equal(report.Summaries, report.Cited + report.Fixable + report.Unfixable);
+    }
+
+    [Fact]
+    public async Task Grounding_report_counts_a_citing_reply_as_covered()
+    {
+        var graph = Indexed();
+        await new SummaryPipeline(graph, new LlmSummarizer(new StubChatClient(), "stub")).RunAsync();
+
+        var report = GroundingReport.Build(graph);
+
+        Assert.True(report.Summaries > 0);
+        Assert.Equal(report.Summaries, report.Cited);   // the default stub cites on every reply
+        Assert.Equal(0, report.Fixable);
+    }
+
     /// <summary>Counts requests and the texts each carried, so batching is observable.</summary>
     private sealed class CountingEmbeddingProvider : IEmbeddingProvider
     {
