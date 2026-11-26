@@ -104,16 +104,51 @@ public static class PromptBuilder
     /// present and usable; the broad bracket scan stays as a fallback for responses that only cite
     /// inline, so nothing that used to be captured is lost.
     /// </summary>
+    private static readonly Regex IdShape = new(@"^[A-Za-z]{1,3}:[\w.`<>,\[\]() ]+$", RegexOptions.Compiled);
+
     public static List<string> ExtractCitations(string text)
     {
         var evidence = EvidenceLine.Match(text);
         if (evidence.Success)
         {
-            var declared = Ids(evidence.Groups[1].Value);
-            if (declared.Count > 0) return declared;
+            var line = evidence.Groups[1].Value;
+
+            var bracketed = Ids(line);
+            if (bracketed.Count > 0) return bracketed;
+
+            // The model often writes the line without the brackets it was asked for. These are
+            // plainly ids, so accept them - discarding them loses evidence we already paid for.
+            var bare = SplitTopLevel(line)
+                .Select(part => part.Trim().Trim('[', ']').Trim())
+                .Where(part => part.Length > 0 && IdShape.IsMatch(part))
+                .Distinct()
+                .ToList();
+            if (bare.Count > 0) return bare;
         }
 
         return Ids(text);
+    }
+
+    /// <summary>
+    /// Splits a comma-separated id list without breaking an id that carries its own parameter list,
+    /// such as M:X.Y(System.String, System.Int32) - splitting naively there yields two half-ids.
+    /// </summary>
+    private static IEnumerable<string> SplitTopLevel(string text)
+    {
+        int depth = 0, start = 0;
+        for (int i = 0; i < text.Length; i++)
+        {
+            switch (text[i])
+            {
+                case '(': depth++; break;
+                case ')': depth = Math.Max(0, depth - 1); break;
+                case ',':
+                case ';':
+                    if (depth == 0) { yield return text[start..i]; start = i + 1; }
+                    break;
+            }
+        }
+        yield return text[start..];
     }
 
     private static List<string> Ids(string text) =>

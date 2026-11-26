@@ -249,6 +249,17 @@ try
             break;
         }
 
+        case "reparse-citations":
+        {
+            var graph = await RequireGraph(store, graphPath);
+            var recovery = CitationRecovery.Recover(graph);
+            await store.SaveAsync(graph);
+            Console.WriteLine($"Citations recovered from stored text: {recovery.Reparsed} summaries " +
+                              $"re-parsed, {recovery.Canonicalised} ids corrected to a real symbol.");
+            Console.WriteLine("No model calls were made.");
+            break;
+        }
+
         case "citations":
         {
             var graph = await RequireGraph(store, graphPath);
@@ -364,6 +375,7 @@ meminerva - a code knowledge-graph memory layer for C#
   meminerva neighborhood <symbolId>   Structural context of a symbol
   meminerva concepts                  List extracted domain concepts
   meminerva stats                     Graph statistics
+  meminerva reparse-citations          Re-derive citations from stored summaries (no model calls)
   meminerva citations [--prompt-version v3]
                                       Grounding coverage: how many summaries cite evidence
                                       --prompt-version V scores only summaries at that version

@@ -165,6 +165,7 @@ Artifacts land in `.meminerva/` (`graph.json`, `embeddings.json`, `files.json`).
 meminerva index <path> [--incremental]  Index a .sln/.csproj into the graph
 meminerva summarize [--force] [--llm]   Summaries + domain concepts + embeddings
 meminerva citations [--prompt-version V]  Grounding coverage: how many summaries cite evidence
+meminerva reparse-citations            Re-derive citations from stored text (no model calls)
 meminerva query "<question>"            Semantic + graph retrieval
 meminerva find <name>                   Fuzzy symbol lookup
 meminerva callers <symbolId>            Who calls this

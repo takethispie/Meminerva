@@ -315,6 +315,99 @@ public class SummaryTests
     }
 
     [Fact]
+    public void An_evidence_line_without_brackets_still_yields_citations()
+    {
+        // Observed in a real corpus: the model writes the line but drops the brackets it was asked
+        // for, and the evidence was being discarded entirely.
+        Assert.Equal(
+            new[] { "M:A.B.C()", "P:A.B.D" },
+            PromptBuilder.ExtractCitations("Prose about the symbol.\nEvidence: M:A.B.C(), P:A.B.D"));
+    }
+
+    [Fact]
+    public void An_id_carrying_its_own_parameter_list_is_not_split()
+    {
+        Assert.Equal(
+            new[] { "M:A.B.C(System.String, System.Int32)" },
+            PromptBuilder.ExtractCitations("Prose.\nEvidence: M:A.B.C(System.String, System.Int32)"));
+    }
+
+    [Fact]
+    public void An_evidence_line_naming_no_symbol_yields_nothing()
+    {
+        Assert.Empty(PromptBuilder.ExtractCitations("Prose.\nEvidence: none available"));
+    }
+
+    [Fact]
+    public void Recovery_fills_citations_from_text_that_is_already_stored()
+    {
+        var graph = Indexed();
+        graph.Summaries["k"] = new SummaryNode
+        {
+            OwnerId = "x",
+            Layer = SummaryLayer.Domain,
+            Text = "Prose.\nEvidence: M:Shop.Orders.OrderService.PlaceOrder(System.Decimal)",
+        };
+
+        var report = CitationRecovery.Recover(graph);
+
+        Assert.Equal(1, report.Reparsed);
+        Assert.Contains("M:Shop.Orders.OrderService.PlaceOrder(System.Decimal)",
+            graph.Summaries["k"].CitedSymbols);
+
+        // Running it again must not keep "recovering" the same thing.
+        Assert.Equal(0, CitationRecovery.Recover(graph).Reparsed);
+    }
+
+    [Fact]
+    public void Recovery_corrects_a_wrong_id_prefix_when_one_node_answers_to_the_name()
+    {
+        var graph = Indexed();
+        var node = graph.Nodes.Values
+            .GroupBy(n => n.Id[(n.Id.IndexOf(':') + 1)..])
+            .First(g => g.Count() == 1)
+            .Single();
+
+        var namePart = node.Id[(node.Id.IndexOf(':') + 1)..];
+        var wrong = $"M:{namePart}";
+        Assert.False(graph.Nodes.ContainsKey(wrong));
+
+        graph.Summaries["k"] = new SummaryNode
+        {
+            OwnerId = node.Id,
+            Layer = SummaryLayer.Technical,
+            Text = "prose",
+            CitedSymbols = { wrong },
+        };
+
+        var report = CitationRecovery.Recover(graph);
+
+        Assert.Equal(1, report.Canonicalised);
+        Assert.Contains(node.Id, graph.Summaries["k"].CitedSymbols);
+    }
+
+    [Fact]
+    public void Recovery_never_guesses_when_a_name_is_shared_by_several_nodes()
+    {
+        var graph = Indexed();
+        graph.Nodes["T:Amb.Pair"] = new GraphNode { Id = "T:Amb.Pair", Kind = NodeKind.Type, Name = "Pair", FullName = "Amb.Pair" };
+        graph.Nodes["P:Amb.Pair"] = new GraphNode { Id = "P:Amb.Pair", Kind = NodeKind.Member, Name = "Pair", FullName = "Amb.Pair" };
+
+        graph.Summaries["k"] = new SummaryNode
+        {
+            OwnerId = "T:Amb.Pair",
+            Layer = SummaryLayer.Technical,
+            Text = "prose",
+            CitedSymbols = { "M:Amb.Pair" },
+        };
+
+        var report = CitationRecovery.Recover(graph);
+
+        Assert.Equal(0, report.Canonicalised);
+        Assert.Contains("M:Amb.Pair", graph.Summaries["k"].CitedSymbols);   // left exactly as written
+    }
+
+    [Fact]
     public void The_evidence_line_wins_over_stray_brackets_in_the_prose()
     {
         // Without this, prose like [see below] would be recorded as a cited symbol.
