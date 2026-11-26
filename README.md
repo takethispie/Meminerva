@@ -526,6 +526,47 @@ Per-question tokens, recall, invented names and wall clock land in `benchmark-re
 > recall; fabricated ones score zero with their inventions counted. That proves the plumbing and the
 > grader, and says nothing about model behaviour — only a live run does.
 
+### Measured on this repo
+
+A full local run on this codebase: `.meminerva-gpu` rebuilt from zero (3829 summaries, 3712 of them
+model-written) summarised by `deepseek-coder-v2-lite-instruct` on an RX 9070 XT. 52 questions across
+4 families, both strategies at the same 4000-token budget, one answer call each, graded against the
+compiled graph:
+
+| family | strategy | ctx tok | recall | perfect | invented | sec |
+|---|---|---|---|---|---|---|
+| Dependencies (12) | grep | 1174 | 58% | 50% | 41 | 37.2 |
+| | **meminerva** | 1860 | **100%** | **100%** | **7** | 40.5 |
+| Explain (12) | grep | 1174 | 66% | 50% | 59 | 33.1 |
+| | **meminerva** | 1718 | **85%** | **75%** | **21** | 74.7 |
+| Impact (12) | grep | 1652 | 35% | 25% | 34 | 65.6 |
+| | **meminerva** | 2001 | **94%** | **92%** | **7** | 76.1 |
+| Locate (16) | grep | 2713 | 36% | 12% | 124 | 92.9 |
+| | **meminerva** | 3304 | **60%** | **38%** | **24** | 82.4 |
+
+| all 52 questions | grep | meminerva |
+|---|---|---|
+| perfect answers | 17 / 52 (33%) | **38 / 52 (73%)** |
+| recall, weighted by gold symbols | 36.5% | **70.9%** |
+| recall, unweighted mean of the four family rates | 48% | **85%** |
+| invented symbol names | 258 | **59** |
+| input tokens per query | 2100 | 2389 |
+| wall clock | 228.8 s | 273.6 s |
+
+Read it as **correctness bought with context, not efficiency**: the memory layer spends ~14% more
+input tokens and ~20% more wall clock, and turns that into 2.2x the perfect answers, roughly double
+the recall and a quarter of the invented names. `grep` invents 258 symbol names because raw source
+text gives the model nothing to anchor identifier spelling to; the graph does.
+
+The gap is widest on the two families compiler truth answers directly — `Impact` (92% vs 25%
+perfect) and `Dependencies` (100% vs 50%) — and narrowest on `Explain` (85% vs 66% recall, 75% vs
+50% perfect). That family is deliberately denied its own answer key, which makes it the fairest
+measure of what the summarised layer is worth on its own: it still wins, by less.
+
+Scope: one codebase, one 16B local model, 52 questions. A signal for this repository, not a general
+claim. Both sides stayed under the token budget (2.3k vs 1.8k), so neither was truncated into
+looking worse.
+
 `.github/workflows/ci.yml` restores, builds and tests on Ubuntu **and** Windows. The suite needs no
 API key and no network — provider paths run against a stub `IChatClient` and a fake
 `HttpMessageHandler`, and Roslyn tests build in-memory compilations instead of loading MSBuild. A
