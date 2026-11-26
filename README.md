@@ -532,12 +532,26 @@ The question this layer exists to answer is *how much context an answer costs*. 
 say nothing (a wrong answer is cheap) and recall alone says nothing (a verbose right answer is
 expensive), so the metric below is **tokens spent per symbol recovered**.
 
-A full local index (`.meminerva-gpu`, rebuilt from zero: 3829 summaries, 3712 model-written),
-answering with `deepseek/deepseek-v4.1-flash`: 52 questions across 4 families, one answer call per
-question per strategy, token counts read back from the provider API, 0 errors in every run. Recall
-is weighted by how many gold symbols each question has:
+One index (`.meminerva-gpu`, rebuilt from zero: 3829 summaries, 3712 model-written), two answering
+models, 52 questions across 4 families, one answer call per question per strategy, `--context-budget`
+swept over 800 / 1500 / 4000, token counts read back from the provider API, 0 errors in every run.
+Recall is weighted by how many gold symbols each question has.
 
-| context budget | strategy | input tok/query | recall | perfect | **tok / gold symbol** |
+Local 16B model — `deepseek-coder-v2-lite-instruct`, served by LM Studio on a local GPU:
+
+| context budget | strategy | input tok/query | recall | perfect | tok / gold symbol |
+|---|---|---|---|---|---|
+| 800 | **meminerva** | 875 | **55.7%** | 30/52 | **519** |
+| 800 | grep | 599 | 23.6% | 10/52 | 802 |
+| 1500 | **meminerva** | 1493 | **61.1%** | 31/52 | 734 |
+| 1500 | grep | 1010 | 34.0% | 12/52 | 883 |
+| 4000 | **meminerva** | 2389 | **70.9%** | 38/52 | 973 |
+| 4000 | grep | 2100 | 36.5% | 17/52 | 1651 |
+
+Cloud model — `deepseek/deepseek-v4.1-flash` over OpenRouter, same index and summaries, embeddings
+still local so retrieval is identical:
+
+| context budget | strategy | input tok/query | recall | perfect | tok / gold symbol |
 |---|---|---|---|---|---|
 | 800 | **meminerva** | 849 | **68.0%** | 39/52 | **492** |
 | 800 | grep | 595 | 43.8% | 21/52 | 552 |
@@ -546,41 +560,45 @@ is weighted by how many gold symbols each question has:
 | 4000 | **meminerva** | 2262 | **85.7%** | 45/52 | 841 |
 | 4000 | grep | 2035 | 59.9% | 28/52 | 1108 |
 
-**The headline: at the tightest budget the memory layer beats grep at five times that budget, in
-every family.**
+**The headline: on both models, at 800 tokens the memory layer beats grep at 4000 — in every family,
+for 2.4x fewer input tokens.**
 
-| recall | meminerva @ 800 tokens | grep @ 4000 tokens |
+| answering model | meminerva @ 800 tok | grep @ 4000 tok |
 |---|---|---|
-| Dependencies | **97%** | 78% |
-| Explain | **97%** | 79% |
-| Impact | **83%** | 64% |
-| Locate | **64%** | 53% |
+| 16B local | **55.7%** (875 tok/query) | 36.5% (2100 tok/query) |
+| cloud | **68.0%** (849 tok/query) | 59.9% (2035 tok/query) |
 
-849 input tokens per query against 2035: **2.4x fewer tokens and still ahead**, with 39 perfect
-answers against roughly 28.
+| recall | local mem@800 | local grep@4000 | cloud mem@800 | cloud grep@4000 |
+|---|---|---|---|---|
+| Dependencies | **88%** | 58% | **97%** | 78% |
+| Explain | **74%** | 66% | **97%** | 79% |
+| Impact | **75%** | 35% | **83%** | 64% |
+| Locate | **46%** | 36% | **64%** | 53% |
 
-Recall does rise with budget for both sides, and the gap between the curves is the argument —
-meminerva climbs 68% -> 73% -> 86% while grep climbs 44% -> 49% -> 60%, so **grep at 4k never
-reaches what meminerva gets at 800**.
+Eight of eight, and on both models the cheapest operating point is the **tightest** budget: 519 and
+492 tokens per recovered symbol at 800, against 973 and 841 at 4000. Giving the model more room costs
+more than the recall it buys back on these questions.
 
 Two things this does **not** claim:
 
-- **At an equal budget meminerva is not the cheaper side.** At 4000 it spends ~11% more input tokens
-  per query (2262 vs 2035), because its context is a whole structural block plus summaries rather
-  than whatever a keyword search happened to match. The advantage is reaching the same recall with a
-  fraction of the context, not being cheaper at any fixed budget.
+- **At an equal budget meminerva is not the cheaper side.** At 4000 the cloud model spends ~11% more
+  input tokens per query (2262 vs 2035), because its context is a whole structural block plus
+  summaries rather than whatever a keyword search matched. The advantage is reaching that recall
+  with a fraction of the context, not being cheaper at any fixed budget.
 - **The one-time corpus build is not amortised here.** Assembling those 3829 summaries cost 1,324.4k
   tokens. That is repaid through answer quality per token, not through raw per-query tokens.
 
 #### What the numbers do not support
 
-- **`invented` is not a headline at this sample size.** Two identical runs, same model, same index,
-  produced 236 and then 129 invented names (Explain alone: 103 then 40). Recall and perfect answers
-  *are* reproducible — 93% of questions got the same verdict in both runs — but any invented-name
-  claim needs a far larger sample.
-- **The gap is model-dependent.** On a 16B local model the advantage was +34 recall points (70.9%
-  vs 36.5%); on the cloud model it is +26 (85.7% vs 59.9%). A stronger answerer closes part of the
-  gap on its own, so the layer is worth most exactly where the model is weakest.
+- **`invented` is not a headline at this sample size.** Two identical runs of the cloud model on the
+  same index produced 236 and then 129 invented names (Explain alone: 103 then 40), and the weak
+  model invents far more with grep than the strong one does (219 vs 3 on Locate at 1500). Recall and
+  perfect answers *are* reproducible — 93% of questions got the same verdict in both identical runs —
+  but any invented-name claim needs a much larger sample.
+- **The gap narrows as the model improves.** At 4000 the advantage is +34 recall points on the 16B
+  model (70.9% vs 36.5%) but +26 on the cloud model (85.7% vs 59.9%); at the crossover it is +19
+  against +8. A stronger answerer closes part of the gap on its own, so the layer is worth most
+  exactly where the model is weakest.
 
 Scope: one codebase, 52 questions, two answering models. A signal for this repository, not a general
 claim.
