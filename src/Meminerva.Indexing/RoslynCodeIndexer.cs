@@ -67,17 +67,7 @@ public sealed class RoslynCodeIndexer : ICodeIndexer
         workspace.WorkspaceFailed += (_, e) =>
             graph.Diagnostics.Add($"{e.Diagnostic.Kind}: {e.Diagnostic.Message}");
 
-        string ext = Path.GetExtension(path).ToLowerInvariant();
-        Solution solution;
-        if (ext == ".sln" || ext == ".slnx")
-        {
-            solution = await workspace.OpenSolutionAsync(path, cancellationToken: ct).ConfigureAwait(false);
-        }
-        else
-        {
-            var project = await workspace.OpenProjectAsync(path, cancellationToken: ct).ConfigureAwait(false);
-            solution = project.Solution;
-        }
+        var solution = await OpenAsync(workspace, path, ct).ConfigureAwait(false);
 
         foreach (var project in solution.Projects)
         {
@@ -98,19 +88,155 @@ public sealed class RoslynCodeIndexer : ICodeIndexer
         return graph;
     }
 
-    /// <summary>
-    /// Index an in-memory compilation. This is the shared engine and the seam tests use
-    /// (no MSBuild, fast and deterministic).
-    /// </summary>
-    public CodeGraph IndexCompilation(Compilation compilation, string rootName = "compilation", IndexingOptions? options = null)
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static async Task<Solution> OpenAsync(MSBuildWorkspace workspace, string path, CancellationToken ct)
     {
-        var graph = new CodeGraph { Root = rootName };
-        IndexCompilationCore(graph, compilation, rootName, options ?? new IndexingOptions());
+        string ext = Path.GetExtension(path).ToLowerInvariant();
+        if (ext is ".sln" or ".slnx")
+            return await workspace.OpenSolutionAsync(path, cancellationToken: ct).ConfigureAwait(false);
+
+        var project = await workspace.OpenProjectAsync(path, cancellationToken: ct).ConfigureAwait(false);
+        return project.Solution;
+    }
+
+    /// <summary>
+    /// Re-index only <paramref name="changedFiles"/>, seeded from a previous graph. Untouched files
+    /// keep their nodes, edges and summaries; changed files are dropped and re-extracted. Mutates
+    /// and returns <paramref name="previous"/>.
+    /// </summary>
+    public async Task<CodeGraph> IndexIncrementalAsync(
+        string solutionOrProjectPath,
+        CodeGraph previous,
+        IReadOnlyCollection<string> changedFiles,
+        IndexingOptions? options = null,
+        CancellationToken ct = default)
+    {
+        MSBuildBootstrap.EnsureRegistered();
+        var resolved = ResolveTarget(solutionOrProjectPath);
+        return await IndexIncrementalWithMSBuildAsync(resolved, previous, changedFiles, options ?? new IndexingOptions(), ct)
+            .ConfigureAwait(false);
+    }
+
+    // Kept separate + NoInlining so MSBuild types are not touched before registration.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static async Task<CodeGraph> IndexIncrementalWithMSBuildAsync(
+        string path, CodeGraph graph, IReadOnlyCollection<string> changedFiles, IndexingOptions options, CancellationToken ct)
+    {
+        var changed = ToPathSet(changedFiles)!;
+        graph.Root = Path.GetFullPath(path);
+        var symbolsBefore = IdsInFiles(graph, changed);
+        DropChangedFileState(graph, changed);
+
+        using var workspace = MSBuildWorkspace.Create();
+        workspace.WorkspaceFailed += (_, e) =>
+            graph.Diagnostics.Add($"{e.Diagnostic.Kind}: {e.Diagnostic.Message}");
+
+        var solution = await OpenAsync(workspace, path, ct).ConfigureAwait(false);
+
+        foreach (var project in solution.Projects)
+        {
+            ct.ThrowIfCancellationRequested();
+            var compilation = await project.GetCompilationAsync(ct).ConfigureAwait(false);
+            if (compilation is null)
+            {
+                graph.Diagnostics.Add($"Skipped project '{project.Name}': MSBuild produced no compilation.");
+                continue;
+            }
+
+            IndexCompilationCore(graph, compilation, project.Name, options, changed);
+        }
+
+        // A renamed or deleted symbol leaves incoming edges from untouched files pointing at an id
+        // that no longer exists. Say so rather than present an incremental graph as exact.
+        var vanished = symbolsBefore.Except(IdsInFiles(graph, changed)).Count();
+        if (vanished > 0)
+        {
+            graph.Diagnostics.Add(
+                $"Incremental index: {vanished} symbol(s) in changed files no longer exist; incoming " +
+                "edges from untouched files may be stale. Run a full index for an exact graph.");
+        }
+
+        graph.Diagnostics = graph.Diagnostics.Distinct().ToList();
         graph.RebuildIndexes();
         return graph;
     }
 
-    private static void IndexCompilationCore(CodeGraph graph, Compilation compilation, string projectName, IndexingOptions options)
+    /// <summary>
+    /// Index an in-memory compilation. This is the shared engine and the seam tests use
+    /// (no MSBuild, fast and deterministic). Pass <paramref name="changedFiles"/> with a
+    /// <paramref name="seed"/> to re-extract only part of the tree.
+    /// </summary>
+    public CodeGraph IndexCompilation(
+        Compilation compilation,
+        string rootName = "compilation",
+        IndexingOptions? options = null,
+        IReadOnlyCollection<string>? changedFiles = null,
+        CodeGraph? seed = null)
+    {
+        var graph = seed ?? new CodeGraph { Root = rootName };
+        graph.Root = rootName;
+
+        var changed = ToPathSet(changedFiles);
+        if (changed is not null) DropChangedFileState(graph, changed);
+
+        IndexCompilationCore(graph, compilation, rootName, options ?? new IndexingOptions(), changed);
+        graph.RebuildIndexes();
+        return graph;
+    }
+
+    /// <summary>Absolute, forward-slashed form, so manifest paths and Roslyn paths compare equal.</summary>
+    public static string NormalizePath(string path) => Path.GetFullPath(path).Replace('\\', '/');
+
+    private static IReadOnlySet<string>? ToPathSet(IReadOnlyCollection<string>? files) =>
+        files is null ? null : new HashSet<string>(files.Select(NormalizePath), StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Ids of the type/member/parameter nodes declared in the given files.</summary>
+    private static HashSet<string> IdsInFiles(CodeGraph graph, IReadOnlySet<string> files) =>
+        graph.Nodes.Values
+            .Where(n => n.Kind is NodeKind.Type or NodeKind.Member or NodeKind.Parameter)
+            .Where(n => !string.IsNullOrEmpty(n.SourceFile) && files.Contains(NormalizePath(n.SourceFile!)))
+            .Select(n => n.Id)
+            .ToHashSet(StringComparer.Ordinal);
+
+    /// <summary>
+    /// Removes the nodes (and their summaries) declared in changed files, plus every edge those
+    /// files <em>own</em>, so they can be re-extracted from scratch.
+    /// </summary>
+    /// <remarks>
+    /// Edges are dropped by SOURCE, never by target. An edge from an untouched file into a changed
+    /// one is still derived from unchanged source and remains valid while the target symbol keeps
+    /// its id; dropping it by target loses it permanently, because the untouched file is never
+    /// re-walked. (Measured: dropping by target lost every incoming edge to the changed file.)
+    /// </remarks>
+    private static void DropChangedFileState(CodeGraph graph, IReadOnlySet<string> changed)
+    {
+        var doomed = IdsInFiles(graph, changed);
+        if (doomed.Count == 0) return;
+
+        foreach (var id in doomed)
+        {
+            graph.Nodes.Remove(id);
+            foreach (var key in graph.Summaries.Values.Where(s => s.OwnerId == id).Select(s => s.Key).ToList())
+                graph.Summaries.Remove(key);
+        }
+
+        graph.Edges.RemoveAll(e => doomed.Contains(e.SourceId));
+        graph.RebuildIndexes();
+    }
+
+    private static bool InChangedFiles(ISymbol symbol, IReadOnlySet<string>? changed)
+    {
+        if (changed is null) return true;
+        foreach (var location in symbol.Locations)
+        {
+            if (!location.IsInSource) continue;
+            var path = location.SourceTree?.FilePath;
+            if (!string.IsNullOrEmpty(path) && changed.Contains(NormalizePath(path))) return true;
+        }
+        return false;
+    }
+
+    private static void IndexCompilationCore(CodeGraph graph, Compilation compilation, string projectName, IndexingOptions options, IReadOnlySet<string>? changed = null)
     {
         var assemblyId = SymbolIds.Assembly(projectName);
         var projectId = SymbolIds.Project(projectName);
@@ -120,13 +246,20 @@ public sealed class RoslynCodeIndexer : ICodeIndexer
 
         var global = compilation.Assembly.GlobalNamespace;
         foreach (var ns in global.GetNamespaceMembers())
-            VisitNamespace(graph, ns, projectId, options);
+            VisitNamespace(graph, ns, projectId, options, changed);
         foreach (var type in global.GetTypeMembers())
-            VisitType(graph, type, projectId, options);
+            VisitType(graph, type, projectId, options, changed);
 
-        // Reference pass: resolve call sites with the semantic model.
+        // Reference pass: resolve call sites with the semantic model. Incrementally, only changed
+        // trees are re-walked - untouched files keep the edges extracted for them previously.
         foreach (var tree in compilation.SyntaxTrees)
         {
+            if (changed is not null
+                && (string.IsNullOrEmpty(tree.FilePath) || !changed.Contains(NormalizePath(tree.FilePath))))
+            {
+                continue;
+            }
+
             var model = compilation.GetSemanticModel(tree);
             var walker = new ReferenceWalker(graph, model);
             walker.Visit(tree.GetRoot());
@@ -135,7 +268,7 @@ public sealed class RoslynCodeIndexer : ICodeIndexer
         FinalizeHashes(graph);
     }
 
-    private static void VisitNamespace(CodeGraph graph, INamespaceSymbol ns, string parentId, IndexingOptions options)
+    private static void VisitNamespace(CodeGraph graph, INamespaceSymbol ns, string parentId, IndexingOptions options, IReadOnlySet<string>? changed = null)
     {
         if (ns.IsGlobalNamespace) return;
         var id = SymbolIds.Namespace(ns.ToDisplayString());
@@ -143,14 +276,16 @@ public sealed class RoslynCodeIndexer : ICodeIndexer
         graph.AddEdge(new GraphEdge { SourceId = parentId, TargetId = id, Kind = EdgeKind.Contains });
 
         foreach (var nested in ns.GetNamespaceMembers())
-            VisitNamespace(graph, nested, id, options);
+            VisitNamespace(graph, nested, id, options, changed);
         foreach (var type in ns.GetTypeMembers())
-            VisitType(graph, type, id, options);
+            VisitType(graph, type, id, options, changed);
     }
 
-    private static void VisitType(CodeGraph graph, INamedTypeSymbol type, string parentId, IndexingOptions options)
+    private static void VisitType(CodeGraph graph, INamedTypeSymbol type, string parentId, IndexingOptions options, IReadOnlySet<string>? changed = null)
     {
         if (type.IsImplicitlyDeclared) return;
+        // Covers every declaring file, so a partial type is re-extracted if any part changed.
+        if (!InChangedFiles(type, changed)) return;
 
         var id = SymbolIdFactory.For(type);
         var node = new GraphNode
@@ -184,13 +319,13 @@ public sealed class RoslynCodeIndexer : ICodeIndexer
             AddAttributeEdge(graph, id, attr);
 
         foreach (var member in type.GetMembers())
-            VisitMember(graph, member, id, options);
+            VisitMember(graph, member, id, options, changed);
 
         foreach (var nested in type.GetTypeMembers())
-            VisitType(graph, nested, id, options);
+            VisitType(graph, nested, id, options, changed);
     }
 
-    private static void VisitMember(CodeGraph graph, ISymbol member, string typeId, IndexingOptions options)
+    private static void VisitMember(CodeGraph graph, ISymbol member, string typeId, IndexingOptions options, IReadOnlySet<string>? changed = null)
     {
         if (member.IsImplicitlyDeclared) return;
         if (member is INamedTypeSymbol) return;
@@ -202,6 +337,7 @@ public sealed class RoslynCodeIndexer : ICodeIndexer
         if (member.Kind is not (SymbolKind.Method or SymbolKind.Property or SymbolKind.Field or SymbolKind.Event)) return;
         if (!options.IncludePrivateMembers && member.DeclaredAccessibility == Accessibility.Private) return;
         if (member.Name.StartsWith("<")) return; // compiler-generated backing members
+        if (!InChangedFiles(member, changed)) return;
 
         var id = SymbolIdFactory.For(member);
         var node = new GraphNode
@@ -261,6 +397,8 @@ public sealed class RoslynCodeIndexer : ICodeIndexer
                         FullName = $"{method.Name}({p.Type.ToDisplayString()})",
                         Signature = p.Type.ToDisplayString(),
                         DeclaringTypeId = typeId,
+                        SourceFile = FirstFile(method),
+                        Line = FirstLine(method),
                     });
                     graph.AddEdge(new GraphEdge { SourceId = id, TargetId = pid, Kind = EdgeKind.HasParameter });
                     graph.AddEdge(new GraphEdge { SourceId = id, TargetId = SymbolIdFactory.For(p.Type), Kind = EdgeKind.UsesType });

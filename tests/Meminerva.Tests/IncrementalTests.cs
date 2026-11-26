@@ -79,4 +79,95 @@ public class IncrementalTests
             Directory.Delete(dir, recursive: true);
         }
     }
+
+    private const string OrderBefore =
+        "namespace Shop; public sealed class OrderService { public bool Charge(decimal a) => a > 0m; }";
+
+    private const string OrderAfter =
+        "namespace Shop; public sealed class OrderService { public bool Charge(decimal a) => a != 0m; }";
+
+    private const string NotifierSource =
+        "namespace Shop; public sealed class EmailNotifier { public void Notify(string m) { } }";
+
+    [Fact]
+    public void Incremental_extraction_rebuilds_only_the_changed_file()
+    {
+        var indexer = new RoslynCodeIndexer();
+        var full = indexer.IndexCompilation(
+            TestCompilation.CreateFrom(("A.cs", OrderBefore), ("B.cs", NotifierSource)), "Shop");
+
+        var notifier = full.Nodes.Values.Single(n => n.Name == "EmailNotifier");
+        var charge = full.Nodes.Values.Single(n => n.Name == "Charge");
+
+        var updated = indexer.IndexCompilation(
+            TestCompilation.CreateFrom(("A.cs", OrderAfter), ("B.cs", NotifierSource)),
+            "Shop",
+            changedFiles: new[] { "A.cs" },
+            seed: full);
+
+        // Untouched file: the very same node object survives, so nothing was re-derived.
+        Assert.Same(notifier, updated.Nodes[notifier.Id]);
+
+        // Changed file: freshly extracted, and it really saw the new source.
+        var reExtracted = updated.Nodes[charge.Id];
+        Assert.NotSame(charge, reExtracted);
+        Assert.Contains("!= 0m", reExtracted.GetExcerpt());
+    }
+
+    [Fact]
+    public async Task Incremental_extraction_keeps_summaries_of_untouched_files()
+    {
+        var indexer = new RoslynCodeIndexer();
+        var graph = indexer.IndexCompilation(
+            TestCompilation.CreateFrom(("A.cs", OrderBefore), ("B.cs", NotifierSource)), "Shop");
+        await new SummaryPipeline(graph, new DeterministicSummarizer()).RunAsync();
+
+        var notifier = graph.Nodes.Values.Single(n => n.Name == "EmailNotifier");
+        var charge = graph.Nodes.Values.Single(n => n.Name == "Charge");
+        Assert.True(graph.Summaries.ContainsKey($"{notifier.Id}::{SummaryLayer.Domain}"));
+        Assert.True(graph.Summaries.ContainsKey($"{charge.Id}::{SummaryLayer.Domain}"));
+
+        indexer.IndexCompilation(
+            TestCompilation.CreateFrom(("A.cs", OrderAfter), ("B.cs", NotifierSource)),
+            "Shop",
+            changedFiles: new[] { "A.cs" },
+            seed: graph);
+
+        // The untouched type keeps its summaries, so no paid-for work is thrown away ...
+        Assert.True(graph.Summaries.ContainsKey($"{notifier.Id}::{SummaryLayer.Domain}"));
+        // ... while the re-extracted symbol is invalidated and will be regenerated.
+        Assert.False(graph.Summaries.ContainsKey($"{charge.Id}::{SummaryLayer.Domain}"));
+    }
+
+
+    private const string CallerSource =
+        "namespace Shop; public sealed class Caller { public bool Go() => new Helper().Work(); }";
+
+    private const string HelperBefore =
+        "namespace Shop; public sealed class Helper { public bool Work() => true; }";
+
+    private const string HelperAfter =
+        "namespace Shop; public sealed class Helper { public bool Work() => 1 == 1; }";
+
+    [Fact]
+    public void Incremental_extraction_keeps_edges_from_untouched_files_into_the_changed_one()
+    {
+        var indexer = new RoslynCodeIndexer();
+        var graph = indexer.IndexCompilation(
+            TestCompilation.CreateFrom(("A.cs", CallerSource), ("B.cs", HelperBefore)), "Shop");
+
+        var go = graph.Nodes.Values.Single(n => n.Name == "Go");
+        var work = graph.Nodes.Values.Single(n => n.Name == "Work");
+        Assert.Contains(graph.Outgoing(go.Id, EdgeKind.Calls), e => e.TargetId == work.Id);
+
+        // A.cs is UNTOUCHED and is not re-walked, so its call edge into B.cs must survive.
+        indexer.IndexCompilation(
+            TestCompilation.CreateFrom(("A.cs", CallerSource), ("B.cs", HelperAfter)),
+            "Shop",
+            changedFiles: new[] { "B.cs" },
+            seed: graph);
+
+        Assert.Contains(graph.Outgoing(go.Id, EdgeKind.Calls), e => e.TargetId == work.Id);
+    }
+
 }

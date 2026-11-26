@@ -6,18 +6,28 @@ namespace Meminerva.Tests.Fixtures;
 /// <summary>Builds an in-memory compilation so tests never touch MSBuild.</summary>
 public static class TestCompilation
 {
-    public static CSharpCompilation Create(string assemblyName = "SampleShop", string? source = null)
-    {
-        var references = ((string)AppContext.GetData("TRUSTED_PLATFORM_ASSEMBLIES")!)
+    public static CSharpCompilation Create(string assemblyName = "SampleShop", string? source = null) =>
+        CSharpCompilation.Create(
+            assemblyName,
+            new[] { CSharpSyntaxTree.ParseText(source ?? SampleSource.Code) },
+            References(),
+            new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
+
+    /// <summary>
+    /// Compiles several named files, so file-scoped (incremental) indexing can be exercised:
+    /// without a path on the syntax tree there is nothing to match against a changed-file set.
+    /// </summary>
+    public static CSharpCompilation CreateFrom(params (string Path, string Source)[] files) =>
+        CSharpCompilation.Create(
+            "NamedSample",
+            files.Select(f => CSharpSyntaxTree.ParseText(f.Source, path: f.Path)),
+            References(),
+            new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
+
+    private static List<MetadataReference> References() =>
+        ((string)AppContext.GetData("TRUSTED_PLATFORM_ASSEMBLIES")!)
             .Split(Path.PathSeparator)
             .Where(p => !string.IsNullOrWhiteSpace(p))
             .Select(p => (MetadataReference)MetadataReference.CreateFromFile(p))
             .ToList();
-
-        return CSharpCompilation.Create(
-            assemblyName,
-            new[] { CSharpSyntaxTree.ParseText(source ?? SampleSource.Code) },
-            references,
-            new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
-    }
 }

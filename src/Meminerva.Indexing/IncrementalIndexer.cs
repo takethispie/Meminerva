@@ -4,13 +4,15 @@ using Meminerva.Core.Utilities;
 namespace Meminerva.Indexing;
 
 /// <summary>Outcome of an incremental indexing run.</summary>
+/// <param name="Strategy">Which path was taken: "reused", "incremental" (per-file) or "full".</param>
 public sealed record IncrementalResult(
     CodeGraph Graph,
     FileManifest Manifest,
     int ChangedFiles,
     bool ReusedAll,
     int SummariesReused = 0,
-    int SummariesDropped = 0);
+    int SummariesDropped = 0,
+    string Strategy = "full");
 
 /// <summary>
 /// Incremental indexing: hash the source tree, and if nothing changed reuse the previous
@@ -31,16 +33,29 @@ public sealed class IncrementalIndexer
         var root = Path.GetDirectoryName(Path.GetFullPath(solutionOrProjectPath)) ?? Directory.GetCurrentDirectory();
         var current = FileManifest.Scan(root);
 
-        var changed = previousManifest is null
-            ? current.Hashes.Keys.Count
-            : previousManifest.ChangedFiles(current).Count;
+        if (previous is not null && previousManifest is not null)
+        {
+            var changed = previousManifest.ChangedFiles(current);
+            if (changed.Count == 0)
+                return new IncrementalResult(previous, current, 0, ReusedAll: true, Strategy: "reused");
 
-        if (previous is not null && previousManifest is not null && changed == 0)
-            return new IncrementalResult(previous, current, 0, ReusedAll: true);
+            // Re-extracting a small change set beats a full pass. Rewriting most of the tree is
+            // cheaper as a full pass than as a surgical merge.
+            if (changed.Count * 2 <= Math.Max(1, current.Hashes.Count))
+            {
+                var incremental = await _indexer
+                    .IndexIncrementalAsync(solutionOrProjectPath, previous,
+                        changed.Select(file => Path.Combine(root, file)).ToList(), null, ct)
+                    .ConfigureAwait(false);
+
+                return new IncrementalResult(incremental, current, changed.Count, ReusedAll: false, Strategy: "incremental");
+            }
+        }
 
         var fresh = await _indexer.IndexAsync(solutionOrProjectPath, null, ct).ConfigureAwait(false);
         var merge = GraphMerge.CarryOver(fresh, previous);
+        var changedCount = previousManifest is null ? current.Hashes.Count : previousManifest.ChangedFiles(current).Count;
 
-        return new IncrementalResult(fresh, current, changed, ReusedAll: false, merge.SummariesReused, merge.SummariesDropped);
+        return new IncrementalResult(fresh, current, changedCount, ReusedAll: false, merge.SummariesReused, merge.SummariesDropped);
     }
 }

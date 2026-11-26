@@ -57,7 +57,7 @@ try
                 var result = await new IncrementalIndexer().IndexAsync(target, previous, previousManifest);
                 await store.SaveAsync(result.Graph);
                 await result.Manifest.SaveAsync(manifestPath);
-                Console.WriteLine($"Incremental: changedFiles={result.ChangedFiles} reusedAll={result.ReusedAll} summariesReused={result.SummariesReused} summariesDropped={result.SummariesDropped}");
+                Console.WriteLine($"Incremental: strategy={result.Strategy} changedFiles={result.ChangedFiles} reusedAll={result.ReusedAll} summariesReused={result.SummariesReused} summariesDropped={result.SummariesDropped}");
                 PrintStats(result.Graph);
                 Console.WriteLine($"Saved graph to {graphPath}");
                 break;
