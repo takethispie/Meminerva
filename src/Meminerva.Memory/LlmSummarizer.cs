@@ -42,14 +42,9 @@ public sealed class LlmSummarizer : ISummarizer
         };
     }
 
-    private static string? ExtractConcept(string text)
-    {
-        foreach (var line in text.Split('\n'))
-        {
-            var trimmed = line.Trim();
-            if (trimmed.StartsWith("Concept:", StringComparison.OrdinalIgnoreCase))
-                return trimmed["Concept:".Length..].Trim();
-        }
-        return null;
-    }
+    /// <summary>
+    /// Shares PromptBuilder's tolerant reader: a runtime that renders the closing lines as markdown
+    /// headings otherwise loses every concept, and the graph quietly falls back to the heuristic.
+    /// </summary>
+    private static string? ExtractConcept(string text) => PromptBuilder.LabelledValue(text, "Concept");
 }

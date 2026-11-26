@@ -96,8 +96,50 @@ public static class PromptBuilder
         _ => "Summarize the symbol. " + EvidenceRule,
     };
 
-    private static readonly Regex EvidenceLine =
-        new(@"(?im)^\s*Evidence\s*:\s*(.+)$", RegexOptions.Compiled);
+    /// <summary>
+    /// Reads a labelled closing line, tolerating the shapes models actually emit. Measured: the same
+    /// model served by a different runtime wrote the markdown-emphasised form
+    /// (<c>**Evidence:**</c>) with the value on the following line, and a strict
+    /// <c>^Evidence:</c> match found nothing - so citations survived only via the fallback scan and
+    /// the Concept line was lost entirely.
+    /// </summary>
+    private static readonly char[] Decoration = { ' ', '\t', '*', '#', '>', '-', '_', '`', '~' };
+
+    public static string? LabelledValue(string text, string label)
+    {
+        var lines = text.Split('\n');
+        for (int i = 0; i < lines.Length; i++)
+        {
+            var inline = AfterLabel(lines[i], label);
+            if (inline is null) continue;
+            if (inline.Length > 0) return inline;
+
+            // Marker alone on its line: the value is the next line that has anything on it.
+            for (int j = i + 1; j < lines.Length; j++)
+            {
+                var next = lines[j].Trim().Trim('*', '_', '`', '~').Trim();
+                if (next.Length > 0) return next;
+            }
+            return null;
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// What follows <paramref name="label"/> and its colon, or null if the line is not that label.
+    /// Decoration is stripped only around the label: removing '-' or '_' everywhere would corrupt
+    /// values that legitimately contain them, such as <c>_graph</c> or "Age-Related Policy".
+    /// </summary>
+    private static string? AfterLabel(string line, string label)
+    {
+        var clean = line.TrimStart(Decoration);
+        if (!clean.StartsWith(label, StringComparison.OrdinalIgnoreCase)) return null;
+
+        var rest = clean[label.Length..].TrimStart(Decoration).TrimStart('*', '`', '~', '_').TrimStart();
+        if (rest.Length == 0 || rest[0] != ':') return null;
+
+        return rest[1..].Trim().Trim('*', '_', '`', '~').Trim();
+    }
 
     /// <summary>
     /// Ids the model said it relied on. The dedicated 'Evidence:' line is authoritative when it is
@@ -108,10 +150,10 @@ public static class PromptBuilder
 
     public static List<string> ExtractCitations(string text)
     {
-        var evidence = EvidenceLine.Match(text);
-        if (evidence.Success)
+        var evidence = LabelledValue(text, "Evidence");
+        if (!string.IsNullOrWhiteSpace(evidence))
         {
-            var line = evidence.Groups[1].Value;
+            var line = evidence;
 
             var bracketed = Ids(line);
             if (bracketed.Count > 0) return bracketed;
