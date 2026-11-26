@@ -528,44 +528,62 @@ Per-question tokens, recall, invented names and wall clock land in `benchmark-re
 
 ### Measured on this repo
 
-A full local run on this codebase: `.meminerva-gpu` rebuilt from zero (3829 summaries, 3712 of them
-model-written) summarised by `deepseek-coder-v2-lite-instruct` on an RX 9070 XT. 52 questions across
-4 families, both strategies at the same 4000-token budget, one answer call each, graded against the
-compiled graph:
+The question this layer exists to answer is *how much context an answer costs*. Raw tokens alone
+say nothing (a wrong answer is cheap) and recall alone says nothing (a verbose right answer is
+expensive), so the metric below is **tokens spent per symbol recovered**.
 
-| family | strategy | ctx tok | recall | perfect | invented | sec |
-|---|---|---|---|---|---|---|
-| Dependencies (12) | grep | 1174 | 58% | 50% | 41 | 37.2 |
-| | **meminerva** | 1860 | **100%** | **100%** | **7** | 40.5 |
-| Explain (12) | grep | 1174 | 66% | 50% | 59 | 33.1 |
-| | **meminerva** | 1718 | **85%** | **75%** | **21** | 74.7 |
-| Impact (12) | grep | 1652 | 35% | 25% | 34 | 65.6 |
-| | **meminerva** | 2001 | **94%** | **92%** | **7** | 76.1 |
-| Locate (16) | grep | 2713 | 36% | 12% | 124 | 92.9 |
-| | **meminerva** | 3304 | **60%** | **38%** | **24** | 82.4 |
+A full local index (`.meminerva-gpu`, rebuilt from zero: 3829 summaries, 3712 model-written),
+answering with `deepseek/deepseek-v4.1-flash`: 52 questions across 4 families, one answer call per
+question per strategy, token counts read back from the provider API, 0 errors in every run. Recall
+is weighted by how many gold symbols each question has:
 
-| all 52 questions | grep | meminerva |
+| context budget | strategy | input tok/query | recall | perfect | **tok / gold symbol** |
+|---|---|---|---|---|---|
+| 800 | **meminerva** | 849 | **68.0%** | 39/52 | **492** |
+| 800 | grep | 595 | 43.8% | 21/52 | 552 |
+| 1500 | **meminerva** | 1431 | **72.9%** | 42/52 | 699 |
+| 1500 | grep | 991 | 49.3% | 23/52 | 740 |
+| 4000 | **meminerva** | 2262 | **85.7%** | 45/52 | 841 |
+| 4000 | grep | 2035 | 59.9% | 28/52 | 1108 |
+
+**The headline: at the tightest budget the memory layer beats grep at five times that budget, in
+every family.**
+
+| recall | meminerva @ 800 tokens | grep @ 4000 tokens |
 |---|---|---|
-| perfect answers | 17 / 52 (33%) | **38 / 52 (73%)** |
-| recall, weighted by gold symbols | 36.5% | **70.9%** |
-| recall, unweighted mean of the four family rates | 48% | **85%** |
-| invented symbol names | 258 | **59** |
-| input tokens per query | 2100 | 2389 |
-| wall clock | 228.8 s | 273.6 s |
+| Dependencies | **97%** | 78% |
+| Explain | **97%** | 79% |
+| Impact | **83%** | 64% |
+| Locate | **64%** | 53% |
 
-Read it as **correctness bought with context, not efficiency**: the memory layer spends ~14% more
-input tokens and ~20% more wall clock, and turns that into 2.2x the perfect answers, roughly double
-the recall and a quarter of the invented names. `grep` invents 258 symbol names because raw source
-text gives the model nothing to anchor identifier spelling to; the graph does.
+849 input tokens per query against 2035: **2.4x fewer tokens and still ahead**, with 39 perfect
+answers against roughly 28.
 
-The gap is widest on the two families compiler truth answers directly — `Impact` (92% vs 25%
-perfect) and `Dependencies` (100% vs 50%) — and narrowest on `Explain` (85% vs 66% recall, 75% vs
-50% perfect). That family is deliberately denied its own answer key, which makes it the fairest
-measure of what the summarised layer is worth on its own: it still wins, by less.
+Recall does rise with budget for both sides, and the gap between the curves is the argument —
+meminerva climbs 68% -> 73% -> 86% while grep climbs 44% -> 49% -> 60%, so **grep at 4k never
+reaches what meminerva gets at 800**.
 
-Scope: one codebase, one 16B local model, 52 questions. A signal for this repository, not a general
-claim. Both sides stayed under the token budget (2.3k vs 1.8k), so neither was truncated into
-looking worse.
+Two things this does **not** claim:
+
+- **At an equal budget meminerva is not the cheaper side.** At 4000 it spends ~11% more input tokens
+  per query (2262 vs 2035), because its context is a whole structural block plus summaries rather
+  than whatever a keyword search happened to match. The advantage is reaching the same recall with a
+  fraction of the context, not being cheaper at any fixed budget.
+- **The one-time corpus build is not amortised here.** Assembling those 3829 summaries cost 1,324.4k
+  tokens. That is repaid through answer quality per token, not through raw per-query tokens.
+
+#### What the numbers do not support
+
+- **`invented` is not a headline at this sample size.** Two identical runs, same model, same index,
+  produced 236 and then 129 invented names (Explain alone: 103 then 40). Recall and perfect answers
+  *are* reproducible — 93% of questions got the same verdict in both runs — but any invented-name
+  claim needs a far larger sample.
+- **The gap is model-dependent.** On a 16B local model the advantage was +34 recall points (70.9%
+  vs 36.5%); on the cloud model it is +26 (85.7% vs 59.9%). A stronger answerer closes part of the
+  gap on its own, so the layer is worth most exactly where the model is weakest.
+
+Scope: one codebase, 52 questions, two answering models. A signal for this repository, not a general
+claim.
 
 `.github/workflows/ci.yml` restores, builds and tests on Ubuntu **and** Windows. The suite needs no
 API key and no network — provider paths run against a stub `IChatClient` and a fake
