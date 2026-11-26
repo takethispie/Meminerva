@@ -435,6 +435,47 @@ public class SummaryTests
     }
 
     [Fact]
+    public async Task Rollup_is_rebuilt_when_the_member_summaries_appear()
+    {
+        var graph = Indexed();
+        var orderService = Find(graph, "OrderService");
+        var key = $"{orderService.Id}::{SummaryLayer.Rollup}";
+
+        // The exact state the bug left behind: a rollup written by an early run, before its members
+        // had summaries. It carries the type's own source hash, which does not move when a member is
+        // summarized, so the old guard treated it as current forever and the stub became permanent.
+        graph.Summaries[key] = new SummaryNode
+        {
+            OwnerId = orderService.Id,
+            Layer = SummaryLayer.Rollup,
+            Text = "OrderService (Class). No member summaries available.",
+            Model = "rollup",
+            PromptVersion = "v3",
+            SourceHash = orderService.SourceHash ?? "",
+            GeneratedAt = DateTimeOffset.UtcNow,
+            Confidence = 0.5,
+        };
+
+        var report = await new SummaryPipeline(graph, new DeterministicSummarizer()).RunAsync();
+
+        Assert.True(report.RollupsGenerated > 0, "the stale rollup was not rebuilt");
+        Assert.DoesNotContain("No member summaries available", graph.Summaries[key].Text);
+    }
+
+    [Fact]
+    public async Task Rollup_is_not_rebuilt_when_its_members_are_unchanged()
+    {
+        var graph = Indexed();
+        await new SummaryPipeline(graph, new DeterministicSummarizer()).RunAsync();
+
+        // The other half of the contract: hashing the inputs must not make every rollup rebuild on
+        // every run, which would rewrite the whole layer each time for no reason.
+        var second = await new SummaryPipeline(graph, new DeterministicSummarizer()).RunAsync();
+
+        Assert.Equal(0, second.RollupsGenerated);
+    }
+
+    [Fact]
     public async Task Grounding_report_ignores_producers_that_are_not_supposed_to_cite()
     {
         var graph = Indexed();

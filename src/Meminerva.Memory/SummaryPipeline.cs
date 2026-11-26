@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using Meminerva.Core.Abstractions;
 using Meminerva.Core.Model;
+using Meminerva.Core.Utilities;
 
 namespace Meminerva.Memory;
 
@@ -316,24 +317,32 @@ public sealed class SummaryPipeline
                 .Select(t => t!)
                 .ToList();
 
+            var kind = type.GetMeta("typeKind") ?? "type";
+            // De-duplicate: members of one type often share phrasing, and repeating it just
+            // burns the agent's context window.
+            var distinct = childSummaries.Distinct().Take(6).Select(s => Truncate(s, 200)).ToList();
+
+            // The invalidation key must cover the rollup's *inputs* - the child summaries it is
+            // composed from. Hashing the type's own SourceHash does not work: that tracks its
+            // members' *source* hashes, which do not move when a member is summarized. Keying on it
+            // froze every rollup at whatever it said during the first run, which on an unfinished
+            // first pass is the stub "No member summaries available" - and it stayed a stub even
+            // once every member of the type had a real summary.
+            var inputHash = Hashing.Stable(
+                $"rollup|{type.Id}|{childSummaries.Count}|{string.Join('\u0001', distinct)}");
+
             var key = $"{type.Id}::{SummaryLayer.Rollup}";
-            // The prompt version matters as much as the source hash here: a rollup is synthesized
-            // from its members' summaries, so a prompt change rewrites every member while the
-            // type's own source is untouched. Without this check the rollups silently stay at the
-            // old version and describe text that no longer exists.
+            // The prompt version matters too: a prompt change rewrites every member's text while
+            // this type's own source is untouched.
             if (!opts.Force
                 && _graph.Summaries.TryGetValue(key, out var existing)
-                && existing.SourceHash == (type.SourceHash ?? "")
+                && existing.SourceHash == inputHash
                 && existing.PromptVersion == opts.PromptVersion
                 && existing.Model == RollupModel)
             {
                 continue;
             }
 
-            var kind = type.GetMeta("typeKind") ?? "type";
-            // De-duplicate: members of one type often share phrasing, and repeating it just
-            // burns the agent's context window.
-            var distinct = childSummaries.Distinct().Take(6).Select(s => Truncate(s, 200)).ToList();
             var text = distinct.Count == 0
                 ? $"{type.Name} ({kind}). No member summaries available."
                 : $"{type.Name} ({kind}) groups {childSummaries.Count} member(s): " + string.Join(" ", distinct);
@@ -345,7 +354,7 @@ public sealed class SummaryPipeline
                 Text = text,
                 Model = RollupModel,
                 PromptVersion = opts.PromptVersion,
-                SourceHash = type.SourceHash ?? "",
+                SourceHash = inputHash,
                 GeneratedAt = DateTimeOffset.UtcNow,
                 Confidence = 0.5,
             };
