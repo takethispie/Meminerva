@@ -119,6 +119,12 @@ try
             // and must survive an embedding failure.
             await store.SaveAsync(graph);
             Console.WriteLine($"Summaries: {report}");
+            if (report.ReplacedFromDifferentProducer > 0)
+            {
+                Console.Error.WriteLine(
+                    $"  warning: {report.ReplacedFromDifferentProducer} summaries written by a different summariser " +
+                    "were overwritten. If they came from --llm, do not run summarize without --llm on this index.");
+            }
             Console.WriteLine($"Domain concepts: {graph.Concepts.Count}");
             foreach (var err in report.Errors.Take(5)) Console.WriteLine($"  ! {err}");
 

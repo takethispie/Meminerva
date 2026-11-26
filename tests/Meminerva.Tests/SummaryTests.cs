@@ -162,4 +162,27 @@ public class SummaryTests
         Assert.True(flushes > 0, "expected the flush hook to be called");
     }
 
+
+    [Fact]
+    public async Task Switching_summarizer_regenerates_instead_of_keeping_the_other_ones_output()
+    {
+        var graph = Indexed();
+        var llm = new SummaryPipeline(graph, new LlmSummarizer(new StubChatClient(), "stub"));
+        var first = await llm.RunAsync();
+
+        // Same summarizer: everything is already there, so nothing is regenerated.
+        var resumed = await llm.RunAsync();
+        Assert.True(first.Generated > 0);
+        Assert.Equal(0, resumed.Generated);
+
+        // Different summarizer: the stored text came from a different producer, so it must be
+        // regenerated rather than left in place (and never silently mixed).
+        var deterministic = new SummaryPipeline(graph, new DeterministicSummarizer());
+        var switched = await deterministic.RunAsync();
+
+        Assert.True(switched.Generated > 0);
+        var id = "M:Shop.Orders.OrderService.PlaceOrder(System.Decimal)";
+        Assert.Equal("deterministic", graph.Summaries[$"{id}::{SummaryLayer.Technical}"].Model);
+    }
+
 }

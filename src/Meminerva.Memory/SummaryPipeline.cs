@@ -49,11 +49,19 @@ public sealed class SummaryReport
     public int Skipped { get; set; }
     public int Failed { get; set; }
     public int RollupsGenerated { get; set; }
+
+    /// <summary>
+    /// Summaries regenerated even though a *different* summariser had written them. Worth
+    /// surfacing: it is the difference between upgrading deterministic text to LLM text, and
+    /// overwriting paid-for LLM text by running without --llm.
+    /// </summary>
+    public int ReplacedFromDifferentProducer { get; set; }
     public TimeSpan Elapsed { get; set; }
     public List<string> Errors { get; set; } = new();
 
     public override string ToString() =>
-        $"generated={Generated} skipped={Skipped} rollups={RollupsGenerated} failed={Failed} in {Elapsed.TotalSeconds:F1}s";
+        $"generated={Generated} skipped={Skipped} rollups={RollupsGenerated} failed={Failed} in {Elapsed.TotalSeconds:F1}s"
+        + (ReplacedFromDifferentProducer > 0 ? $"  (replaced {ReplacedFromDifferentProducer} from another summariser)" : "");
 }
 
 /// <summary>
@@ -103,13 +111,25 @@ public sealed class SummaryPipeline
             foreach (var layer in opts.Layers)
             {
                 var key = $"{node.Id}::{layer}";
+                // Model is part of the identity: without it, running the deterministic path over
+                // an LLM-summarized graph would skip nothing and silently overwrite every
+                // paid-for LLM summary with template text.
                 if (!opts.Force
                     && _graph.Summaries.TryGetValue(key, out var existing)
                     && existing.SourceHash == (node.SourceHash ?? "")
-                    && existing.PromptVersion == opts.PromptVersion)
+                    && existing.PromptVersion == opts.PromptVersion
+                    && existing.Model == _summarizer.Name)
                 {
                     report.Skipped++;
                     continue;
+                }
+
+                if (_graph.Summaries.TryGetValue(key, out var previous)
+                    && !string.IsNullOrEmpty(previous.Model)
+                    && previous.Model != _summarizer.Name
+                    && previous.SourceHash == (node.SourceHash ?? ""))
+                {
+                    report.ReplacedFromDifferentProducer++;
                 }
 
                 try
