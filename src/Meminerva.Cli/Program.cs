@@ -22,6 +22,10 @@ var useLlm = false;
 var symbolLimit = 0;
 var concurrency = 0;
 var promptVersionFilter = "";
+var inputPrice = 0.15;
+var outputPrice = 0.60;
+var embeddingPrice = 0.02;
+var outputTokensPerCall = 340;
 var positionals = new List<string>();
 
 for (int i = 1; i < args.Length; i++)
@@ -35,6 +39,10 @@ for (int i = 1; i < args.Length; i++)
         case "--limit": symbolLimit = int.Parse(args[++i]); break;
         case "--concurrency": concurrency = int.Parse(args[++i]); break;
         case "--prompt-version": promptVersionFilter = args[++i]; break;
+        case "--in-price": inputPrice = double.Parse(args[++i]); break;
+        case "--out-price": outputPrice = double.Parse(args[++i]); break;
+        case "--embed-price": embeddingPrice = double.Parse(args[++i]); break;
+        case "--output-tokens": outputTokensPerCall = int.Parse(args[++i]); break;
         default:
             if (!args[i].StartsWith("--")) positionals.Add(args[i]);
             break;
@@ -260,6 +268,67 @@ try
             break;
         }
 
+        case "estimate":
+        {
+            var graph = await RequireGraph(store, graphPath);
+
+            // Measured, not guessed: every prompt this run would send is built here so the input
+            // token figure reflects the actual neighbourhoods and excerpts, which no formula on
+            // symbol count can predict.
+            var pipelineOptions = new SummaryPipelineOptions();
+            var neighborhood = new NeighborhoodBuilder(graph);
+            var targets = graph.NodesOfKind(NodeKind.Member).Concat(graph.NodesOfKind(NodeKind.Type)).ToList();
+
+            long promptChars = 0;
+            long calls = 0;
+            foreach (var node in targets)
+            {
+                var context = neighborhood.Build(node.Id);
+                foreach (var layer in pipelineOptions.Layers)
+                {
+                    promptChars += PromptBuilder.System.Length +
+                                   PromptBuilder.Build(new SummaryRequest
+                                   {
+                                       Target = node, Layer = layer, Context = context,
+                                   }).Length;
+                    calls++;
+                }
+            }
+
+            int completionTokens = outputTokensPerCall;
+            long inputTokens = promptChars / 4;
+            long outputTokens = calls * completionTokens;
+
+            // What gets embedded is the generated text (plus one rollup per type).
+            long embeddingInputs = calls + graph.NodesOfKind(NodeKind.Type).Count();
+            long embeddingTokens = embeddingInputs * completionTokens;
+
+            double chatCost = inputTokens / 1_000_000.0 * inputPrice + outputTokens / 1_000_000.0 * outputPrice;
+            double embedCost = embeddingTokens / 1_000_000.0 * embeddingPrice;
+
+            Console.WriteLine($"Cost estimate: {Path.GetFullPath(graphPath)}");
+            Console.WriteLine();
+            Console.WriteLine($"  symbols            {targets.Count} ({graph.NodesOfKind(NodeKind.Member).Count()} members, {graph.NodesOfKind(NodeKind.Type).Count()} types)");
+            Console.WriteLine($"  layers             {pipelineOptions.Layers.Count} per symbol");
+            Console.WriteLine($"  chat calls         {calls:N0}");
+            Console.WriteLine($"  prompt tokens      {inputTokens:N0}  (measured: {promptChars:N0} chars across every real prompt)");
+            Console.WriteLine($"  completion tokens  {outputTokens:N0}  (assumed {completionTokens}/call - calibrate with --output-tokens)");
+            Console.WriteLine($"  embedding inputs   {embeddingInputs:N0}  (~{embeddingTokens:N0} tokens, batched {Math.Ceiling(embeddingInputs / 64.0):N0} requests)");
+            Console.WriteLine();
+            Console.WriteLine($"  chat               ${chatCost:F4}   (@ ${inputPrice:F2}/M in, ${outputPrice:F2}/M out)");
+            Console.WriteLine($"  embeddings         ${embedCost:F4}   (@ ${embeddingPrice:F2}/M)");
+            Console.WriteLine($"  TOTAL              ${chatCost + embedCost:F4}");
+            Console.WriteLine();
+            // Measured per-call latency (4.4s) divided by the concurrency actually in flight. Using
+            // an already-concurrent rate here would double-count and understate the wait eightfold.
+            const double perCallSeconds = 4.4;
+            var inFlight = new SummaryPipelineOptions().MaxConcurrency;
+            Console.WriteLine($"  at --concurrency {inFlight}: roughly {calls * perCallSeconds / inFlight / 60.0:F0} min wall clock" +
+                              $" (at {perCallSeconds}s/call; measure yours with a trial run)");
+            Console.WriteLine($"  a {Math.Max(1, calls / 20)}-symbol trial (5% of the run) costs about ${(chatCost + embedCost) * 0.05:F4}");
+            break;
+        }
+
         case "citations":
         {
             var graph = await RequireGraph(store, graphPath);
@@ -375,6 +444,9 @@ meminerva - a code knowledge-graph memory layer for C#
   meminerva neighborhood <symbolId>   Structural context of a symbol
   meminerva concepts                  List extracted domain concepts
   meminerva stats                     Graph statistics
+  meminerva estimate                  Cost preflight: calls, tokens and $ for this graph
+                                      --in-price/--out-price/--embed-price  per 1M tokens
+                                      --output-tokens N  assumed completion tokens per call
   meminerva reparse-citations          Re-derive citations from stored summaries (no model calls)
   meminerva citations [--prompt-version v3]
                                       Grounding coverage: how many summaries cite evidence

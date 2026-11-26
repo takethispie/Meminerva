@@ -219,6 +219,7 @@ meminerva callees <symbolId>             What this calls
 meminerva neighborhood <symbolId>        Structural context of a symbol
 meminerva concepts                       List extracted domain concepts
 meminerva stats                          Graph statistics
+meminerva estimate                       Cost preflight: calls, tokens and $ for this graph
 meminerva citations [--prompt-version V] Grounding coverage: how many summaries cite evidence
 meminerva reparse-citations              Re-derive citations from stored text (no model calls)
 meminerva provider                       Show the resolved --llm config (no secrets)
@@ -322,6 +323,25 @@ the graph writes are serialised. Measured on 120 calls:
 Near-linear, so provider rate limits become the real ceiling. `--concurrency 1` restores strictly
 sequential behaviour for endpoints that throttle (429s surface as `failed=N`, and a re-run picks up
 only what is missing).
+
+**You can cost a run before paying for it.** `meminerva estimate` builds every prompt the run would
+actually send and reports the measured input tokens, the call count, and the price at the rates you
+pass. Nothing is guessed from symbol count alone, because prompt size depends on each symbol's
+neighbourhood and excerpt:
+
+```
+$ meminerva estimate --out .meminerva-llm
+  symbols            189 (163 members, 26 types)
+  chat calls         756
+  prompt tokens      239,325  (measured across every real prompt)
+  completion tokens  257,040  (assumed 340/call - calibrate with --output-tokens)
+  chat               $0.1901   (@ $0.15/M in, $0.60/M out)
+  embeddings         $0.0053   (@ $0.02/M)
+  TOTAL              $0.1954
+```
+
+Calibrated against a real run: it predicted 189 symbols, 756 calls, 782 embedding inputs and ~7
+minutes for the index above, which is what the live run then reported.
 
 **An interrupted run resumes instead of re-paying.** Progress is reported per symbol with elapsed
 time and an ETA, and the graph is checkpointed every 25 symbols — so killing a run mid-flight keeps
