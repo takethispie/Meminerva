@@ -43,7 +43,19 @@ public sealed class OpenAiCompatibleEmbeddingProvider : IEmbeddingProvider
 
     public async Task<float[]> EmbedAsync(string text, CancellationToken ct = default)
     {
-        var request = new EmbeddingRequest(_model, new[] { text }, "float");
+        var vectors = await EmbedBatchAsync(new[] { text }, ct).ConfigureAwait(false);
+        return vectors.Count > 0 ? vectors[0] : Array.Empty<float>();
+    }
+
+    /// <summary>
+    /// One request for the whole batch. The endpoint takes an array of inputs, so this is the
+    /// difference between one HTTP round-trip per summary and one per batch.
+    /// </summary>
+    public async Task<IReadOnlyList<float[]>> EmbedBatchAsync(IReadOnlyList<string> texts, CancellationToken ct = default)
+    {
+        if (texts.Count == 0) return Array.Empty<float[]>();
+
+        var request = new EmbeddingRequest(_model, texts.ToArray(), "float");
         using var content = new StringContent(JsonSerializer.Serialize(request, Json), Encoding.UTF8, "application/json");
         using var response = await _http.PostAsync("embeddings", content, ct).ConfigureAwait(false);
 
@@ -54,9 +66,30 @@ public sealed class OpenAiCompatibleEmbeddingProvider : IEmbeddingProvider
         }
 
         var dto = await response.Content.ReadFromJsonAsync<EmbeddingDto>(Json, ct).ConfigureAwait(false);
-        var vector = dto?.Data?.FirstOrDefault()?.Embedding ?? Array.Empty<float>();
-        if (vector.Length > 0) _dimensions = vector.Length;
-        return vector;
+        var data = dto?.Data ?? Array.Empty<EmbedDto>();
+
+        // Place by the returned index rather than by position: the API is not obliged to answer in
+        // request order, and a misaligned vector silently attaches the wrong meaning to a summary.
+        var vectors = new float[texts.Count][];
+        for (int position = 0; position < data.Length; position++)
+        {
+            var slot = data[position].Index ?? position;
+            if (slot < 0 || slot >= vectors.Length) continue;
+            vectors[slot] = data[position].Embedding ?? Array.Empty<float>();
+        }
+
+        var missing = 0;
+        for (int i = 0; i < vectors.Length; i++)
+            if (vectors[i] is null) { vectors[i] = Array.Empty<float>(); missing++; }
+
+        // Fail loudly: a short response means silently unsearchable summaries, which is worse than
+        // an error the caller can split the batch over.
+        if (missing > 0)
+            throw new InvalidOperationException(
+                $"Embedding provider returned {data.Length} vectors for {texts.Count} inputs; {missing} are missing.");
+
+        if (vectors[0].Length > 0) _dimensions = vectors[0].Length;
+        return vectors;
     }
 
     public void Dispose()
@@ -71,5 +104,7 @@ public sealed class OpenAiCompatibleEmbeddingProvider : IEmbeddingProvider
         [property: JsonPropertyName("input")] string[] Input,
         [property: JsonPropertyName("encoding_format")] string EncodingFormat);
     private sealed record EmbeddingDto(EmbedDto[]? Data);
-    private sealed record EmbedDto(float[]? Embedding);
+    private sealed record EmbedDto(
+        [property: JsonPropertyName("index")] int? Index,
+        [property: JsonPropertyName("embedding")] float[]? Embedding);
 }

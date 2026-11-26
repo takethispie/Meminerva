@@ -95,8 +95,8 @@ public class SummaryTests
 
         var provider = new HashingEmbeddingProvider();
         var vectors = new VectorMemoryStore();
-        var count = await EmbeddingIndexer.BuildAsync(graph, provider, vectors);
-        Assert.True(count > 0);
+        var embeddedReport = await EmbeddingIndexer.BuildAsync(graph, provider, vectors);
+        Assert.True(embeddedReport.Generated > 0);
 
         var engine = new MemoryQueryEngine(graph, vectors, provider);
         var hits = await engine.SearchSummariesAsync("charge payment order");
@@ -264,6 +264,117 @@ public class SummaryTests
             .RunAsync(new SummaryPipelineOptions { MaxConcurrency = 1 });
 
         Assert.Equal(1, probe.MaxObserved);
+    }
+
+    /// <summary>Counts requests and the texts each carried, so batching is observable.</summary>
+    private sealed class CountingEmbeddingProvider : IEmbeddingProvider
+    {
+        private readonly int _failAbove;
+
+        public CountingEmbeddingProvider(int failAbove = int.MaxValue) => _failAbove = failAbove;
+
+        public string Name => "counting";
+        public int Dimensions => 4;
+
+        /// <summary>How many texts each request carried, failures included.</summary>
+        public List<int> Calls { get; } = new();
+
+        public Task<float[]> EmbedAsync(string text, CancellationToken ct = default)
+        {
+            Calls.Add(1);
+            return Task.FromResult(Vector(text));
+        }
+
+        public Task<IReadOnlyList<float[]>> EmbedBatchAsync(IReadOnlyList<string> texts, CancellationToken ct = default)
+        {
+            Calls.Add(texts.Count);
+            if (texts.Count > _failAbove)
+                throw new InvalidOperationException($"provider rejects {texts.Count} inputs");
+            return Task.FromResult<IReadOnlyList<float[]>>(texts.Select(Vector).ToList());
+        }
+
+        /// <summary>Text-dependent, so a reused vector is distinguishable from a stale one.</summary>
+        private static float[] Vector(string text) =>
+            new[] { (float)text.Length, text.Length > 0 ? text[0] : 0f, 1f, 0f };
+    }
+
+    private static async Task<(CodeGraph Graph, CountingEmbeddingProvider Provider, VectorMemoryStore Vectors)>
+        EmbeddedAsync(int batchSize = 8, int failAbove = int.MaxValue)
+    {
+        var graph = Indexed();
+        await new SummaryPipeline(graph, new DeterministicSummarizer()).RunAsync();
+
+        var provider = new CountingEmbeddingProvider(failAbove);
+        var vectors = new VectorMemoryStore();
+        await EmbeddingIndexer.BuildAsync(graph, provider, vectors, new EmbeddingIndexOptions { BatchSize = batchSize });
+
+        return (graph, provider, vectors);
+    }
+
+    [Fact]
+    public async Task Embedding_sends_many_texts_per_call_instead_of_one()
+    {
+        var (graph, provider, vectors) = await EmbeddedAsync(batchSize: 8);
+
+        Assert.Equal(graph.Summaries.Count, vectors.Count);
+        Assert.True(provider.Calls.Count < graph.Summaries.Count / 2,
+            $"{provider.Calls.Count} requests for {graph.Summaries.Count} summaries");
+        Assert.All(provider.Calls, n => Assert.True(n > 1, $"a request carried only {n} text(s)"));
+    }
+
+    [Fact]
+    public async Task Re_embedding_an_unchanged_graph_reuses_everything_and_makes_no_request()
+    {
+        var (graph, provider, vectors) = await EmbeddedAsync();
+        provider.Calls.Clear();
+
+        var again = await EmbeddingIndexer.BuildAsync(graph, provider, vectors,
+            new EmbeddingIndexOptions { BatchSize = 8 });
+
+        Assert.Equal(0, again.Generated);
+        Assert.Equal(graph.Summaries.Count, again.Reused);
+        Assert.Equal(0, again.Removed);
+        Assert.Empty(provider.Calls);
+    }
+
+    [Fact]
+    public async Task Changing_one_summary_re_embeds_only_that_summary()
+    {
+        var (graph, provider, vectors) = await EmbeddedAsync();
+        provider.Calls.Clear();
+
+        graph.Summaries.Values.First().Text += " (revised)";
+
+        var again = await EmbeddingIndexer.BuildAsync(graph, provider, vectors,
+            new EmbeddingIndexOptions { BatchSize = 8 });
+
+        Assert.Equal(1, again.Generated);
+        Assert.Equal(graph.Summaries.Count - 1, again.Reused);
+    }
+
+    [Fact]
+    public async Task Vectors_for_summaries_that_no_longer_exist_are_pruned()
+    {
+        var (graph, provider, vectors) = await EmbeddedAsync();
+        var before = vectors.Count;
+
+        graph.Summaries.Remove(graph.Summaries.Keys.First());
+
+        var again = await EmbeddingIndexer.BuildAsync(graph, provider, vectors);
+
+        Assert.Equal(1, again.Removed);
+        Assert.Equal(before - 1, vectors.Count);
+    }
+
+    [Fact]
+    public async Task A_rejected_batch_is_split_rather_than_lost()
+    {
+        // The provider refuses anything above 2 inputs, so the indexer must halve until it fits.
+        var (graph, provider, vectors) = await EmbeddedAsync(batchSize: 64, failAbove: 2);
+
+        Assert.Equal(graph.Summaries.Count, vectors.Count);
+        Assert.Contains(provider.Calls, n => n > 2);    // requests the provider rejected were made...
+        Assert.Contains(provider.Calls, n => n <= 2);   // ...and the halves that fitted succeeded
     }
 
 }

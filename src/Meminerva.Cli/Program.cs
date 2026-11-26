@@ -138,11 +138,31 @@ try
             var vectors = new VectorMemoryStore();
             try
             {
-                var embedded = await EmbeddingIndexer.BuildAsync(graph, embedder, vectors);
+                // Reuse the vectors already persisted for this provider: each is skipped by text
+                // hash, so a re-run only pays for what actually changed. Vectors from a different
+                // provider are never mixed in - cosine would compare them up to the shorter length
+                // and be silently wrong instead of failing.
+                var metaPath = Path.Combine(artifactDir, "embeddings.meta.json");
+                var priorMeta = await EmbeddingMeta.LoadAsync(metaPath);
+                // The provider *name* identifies the model and therefore the vector space. Its
+                // declared Dimensions is not usable here: a provider may only learn its real width
+                // from the first response, so comparing it to the stored width refuses to reuse
+                // vectors that are in fact perfectly compatible.
+                if (priorMeta is not null && priorMeta.Provider == embedder.Name)
+                {
+                    await vectors.LoadAsync(vectorPath);
+                }
+                else if (priorMeta is not null)
+                {
+                    Console.WriteLine($"  embeddings were built by '{priorMeta.Provider}' ({priorMeta.Dimensions}d); " +
+                                      $"rebuilding for '{embedder.Name}' ({embedder.Dimensions}d).");
+                }
+
+                var embeddingReport = await EmbeddingIndexer.BuildAsync(graph, embedder, vectors);
                 await vectors.SaveAsync(vectorPath);
-                await EmbeddingMeta.SaveAsync(Path.Combine(artifactDir, "embeddings.meta.json"),
-                    new EmbeddingMeta(embedder.Name, embedder.Dimensions));
-                Console.WriteLine($"Embedded {embedded} summaries ({embedder.Name}).");
+                await EmbeddingMeta.SaveAsync(metaPath, new EmbeddingMeta(embedder.Name, embedder.Dimensions));
+                Console.WriteLine($"Embeddings: {embeddingReport} via {embedder.Name}.");
+                foreach (var err in embeddingReport.Errors.Take(3)) Console.Error.WriteLine($"  ! {err}");
             }
             catch (Exception ex)
             {

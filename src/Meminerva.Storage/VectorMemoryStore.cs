@@ -18,12 +18,32 @@ public sealed class VectorMemoryStore
 
     public void Clear() => _items.Clear();
 
-    public void Add(string ownerId, SummaryLayer layer, float[] vector)
+    public void Add(string ownerId, SummaryLayer layer, float[] vector, string textHash = "")
     {
         if (vector.Length == 0) return;
         _items.RemoveAll(i => i.OwnerId == ownerId && i.Layer == layer);
-        _items.Add(new VectorRecord { OwnerId = ownerId, Layer = layer, Vector = vector });
+        _items.Add(new VectorRecord { OwnerId = ownerId, Layer = layer, Vector = vector, TextHash = textHash });
     }
+
+    /// <summary>
+    /// The stored vector for a summary plus the hash of the text it was built from, so a caller can
+    /// tell a still-valid vector from a stale one. Null when nothing is stored.
+    /// </summary>
+    public (float[] Vector, string TextHash)? Get(string ownerId, SummaryLayer layer)
+    {
+        foreach (var record in _items)
+            if (record.OwnerId == ownerId && record.Layer == layer)
+                return (record.Vector, record.TextHash);
+        return null;
+    }
+
+    /// <summary>
+    /// Drops every vector whose summary no longer exists or is no longer wanted, reporting how many
+    /// went. Replaces clear-then-rebuild, which discarded vectors that were still perfectly valid
+    /// and forced a full re-embed on every run.
+    /// </summary>
+    public int RemoveExcept(IReadOnlySet<(string OwnerId, SummaryLayer Layer)> keep) =>
+        _items.RemoveAll(i => !keep.Contains((i.OwnerId, i.Layer)));
 
     public IReadOnlyList<(string OwnerId, SummaryLayer Layer, double Score)> Search(float[] query, int limit = 5, SummaryLayer? layer = null)
     {
@@ -73,5 +93,9 @@ public sealed class VectorMemoryStore
         public string OwnerId { get; set; } = "";
         public SummaryLayer Layer { get; set; }
         public float[] Vector { get; set; } = Array.Empty<float>();
+
+        /// <summary>Hash of the summary text this vector was built from. Empty for vectors written
+        /// before this was recorded: those are rebuilt once and then reused.</summary>
+        public string TextHash { get; set; } = "";
     }
 }

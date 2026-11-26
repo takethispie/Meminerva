@@ -330,10 +330,19 @@ Tools (ids are always echoed so the model can chain calls):
 
 A missing index is reported as an actionable message from the tool, not a server crash.
 
+> Embeddings are batched and reused. The `/embeddings` endpoint takes an array, so several
+> summaries go per request, and each stored vector records a hash of the text it was built from.
+> A re-run therefore re-embeds only what actually changed — editing one summary costs one call,
+> and an unchanged index costs none. A batch the provider rejects (too many inputs, one input over
+> a per-request limit) is **halved and retried** rather than lost, degrading to one call per text
+> instead of failing 64 summaries at once.
+
 > Embedding provenance matters: `summarize` writes `embeddings.meta.json` recording which
 > provider produced the vectors. The server only uses vectors whose provider matches (and whose
 > dimensions agree) — otherwise it silently falls back to lexical search rather than comparing
-> mismatched vectors, which would corrupt cosine similarity.
+> mismatched vectors, which would corrupt cosine similarity. For the same reason, `summarize` only
+> reuses persisted vectors when the stored provider name matches; switching embedding model
+> rebuilds rather than mixing two vector spaces.
 
 ---
 
