@@ -55,7 +55,7 @@ Two retrieval modes, used together:
 | `Meminerva.Providers` | Real providers: OpenAI-compatible `IChatClient` + embeddings (no heavy SDK) |
 | `Meminerva.Query` | `MemoryQueryEngine`: traversal + semantic retrieval + composite query |
 | `Meminerva.Cli` | End-to-end command line: index → summarize → query |
-| `Meminerva.Tests` | xUnit: 62 tests — indexer, query, retrieval, summarization, providers, store, incremental |
+| `Meminerva.Tests` | xUnit: 91 tests — indexer, query, retrieval, summarization, providers, store, incremental, concurrency, grounding |
 
 ---
 
@@ -114,24 +114,62 @@ Four rules make this trustworthy rather than plausible-sounding fiction:
    summary too. Re-runs only regenerate what changed — *including rollups*, which track the prompt
    version as well, because they are synthesized from member summaries rather than from the type's
    own source.
-
 4. **Protection.** Output an LLM (or a human) produced is never overwritten by a cheaper
    summariser without `--force`. Running `summarize` without `--llm` over an `--llm` index is
    **refused outright** — that work is not free to recompute. Upgrading *free* output (the
    deterministic summariser, rollups) to `--llm` needs no override, because there is nothing of
    value to lose.
 
-That last point is what keeps this affordable and correct at repo scale.
+Together these keep the corpus *trustworthy* (never invented), *current* (never silently stale)
+and *safe to regenerate* (never silently overwritten).
+
+### Measuring grounding
+
+Citations are only worth storing if they are real and countable, so there is a command for it:
+
+```
+$ meminerva citations --out .meminerva-llm
+  layer          summaries   cited  coverage  recoverable
+  Domain               189     189     100%            0
+  Implementation       189     189     100%            0
+  Role                 189     189     100%            0
+  Technical            189     189     100%            0
+  TOTAL                756     756     100%            0
+```
+
+`recoverable` is the column that matters: units that missed the property even though the prompt
+supplied what they needed. Reporting it apart from units that had nothing to cite is what separates
+a prompt problem from a data problem — they need opposite fixes. `--prompt-version V` scores only
+the summaries one prompt version wrote, which is what makes a cheap `--limit` probe readable: a few
+units are invisible in a corpus average still dominated by the old version.
+
+How this repo got there, measured at each step:
+
+| | coverage |
+|---|---|
+| citation rule stated only as prose in the system prompt | 265 / 756 (35%) |
+| same rule re-requested as an explicit `Evidence: [id], [id]` closing line | 735 / 756 (97%) |
+| + lenient parsing and a retroactive re-parse (`meminerva reparse-citations`) | **756 / 756** |
+
+The leniency earns its keep: the model writes the `Evidence:` line but sometimes drops the brackets
+it was asked for, and a parser demanding `[id]` silently discards evidence it was just handed.
+Recovery is free because the summary text is already on disk — the re-parse makes **zero model
+calls**, which is why it is a separate command rather than another paid run.
 
 ---
 
 ## Domain concepts
 
-`DomainConceptExtractor` turns type names into queryable domain concept nodes
-(`OrderService` → concept **Order**) and links members to them, so the domain vocabulary
-becomes part of the graph. The shipped extractor is a **heuristic** (provenance =
-`Heuristic`, confidence 0.4). For real domain modeling, wire the LLM summarizer's
-`ConceptName` output into concept creation — the interface is already there.
+Domain concepts are first-class nodes (`C:order`), so the domain vocabulary is queryable
+alongside the structure. Two producers feed them, told apart by `Provenance`:
+
+- **Heuristic** — `DomainConceptExtractor` derives concepts from type names (`OrderService` →
+  concept **Order**), confidence 0.4. It fills in symbols nothing else modelled.
+- **Llm** — with `--llm`, the Domain layer's `Concept:` line is recorded as that symbol's concept.
+  The deterministic pass *defers* to it instead of second-guessing it, and a rebuild deletes only
+  its own provenance, so the model's work is never erased on the next run.
+
+On the LLM index in this repo, 189 symbols produced 153 concepts this way.
 
 ---
 
@@ -150,29 +188,39 @@ dotnet run --project src/Meminerva.Cli -- summarize
 # 2b. ... with a real model (needs MEMINERVA_API_KEY; falls back if absent)
 dotnet run --project src/Meminerva.Cli -- summarize --llm
 
+# 2c. Validate the provider on a bounded trial first - tens of calls, not thousands
+dotnet run --project src/Meminerva.Cli -- summarize --llm --limit 8 --out .meminerva-probe
+dotnet run --project src/Meminerva.Cli -- citations --prompt-version v3 --out .meminerva-probe
+
 # 3. Ask questions
 dotnet run --project src/Meminerva.Cli -- query "how does the pipeline decide what to regenerate"
 dotnet run --project src/Meminerva.Cli -- callers M:Meminerva.Memory.SummaryPipeline.RunAsync
 dotnet run --project src/Meminerva.Cli -- concepts
 ```
 
-Artifacts land in `.meminerva/` (`graph.json`, `embeddings.json`, `files.json`). Use
+Artifacts land in `.meminerva/` (`graph.json`, `embeddings.json`, `embeddings.meta.json`,
+`files.json`). Use
 `--out <dir>` to change that. `summarize --force` regenerates everything ignoring hashes.
 
 ### Commands
 
 ```
-meminerva index <path> [--incremental]  Index a .sln/.csproj into the graph
-meminerva summarize [--force] [--llm]   Summaries + domain concepts + embeddings
-meminerva citations [--prompt-version V]  Grounding coverage: how many summaries cite evidence
-meminerva reparse-citations            Re-derive citations from stored text (no model calls)
-meminerva query "<question>"            Semantic + graph retrieval
-meminerva find <name>                   Fuzzy symbol lookup
-meminerva callers <symbolId>            Who calls this
-meminerva callees <symbolId>            What this calls
-meminerva neighborhood <symbolId>       Structural context of a symbol
-meminerva concepts                      List extracted domain concepts
-meminerva stats                         Graph statistics
+meminerva index <path> [--incremental]   Index a .sln/.csproj (or a dir) into the graph
+meminerva summarize [options]            Summaries + domain concepts + embeddings
+                                         --llm            use the configured endpoint
+                                         --force          regenerate everything, ignoring hashes
+                                         --limit N        cap the symbol count (cheap trial run)
+                                         --concurrency N  calls in flight (default 8)
+meminerva query "<question>"             Semantic + graph retrieval
+meminerva find <name>                    Fuzzy symbol lookup
+meminerva callers <symbolId>             Who calls this
+meminerva callees <symbolId>             What this calls
+meminerva neighborhood <symbolId>        Structural context of a symbol
+meminerva concepts                       List extracted domain concepts
+meminerva stats                          Graph statistics
+meminerva citations [--prompt-version V] Grounding coverage: how many summaries cite evidence
+meminerva reparse-citations              Re-derive citations from stored text (no model calls)
+meminerva provider                       Show the resolved --llm config (no secrets)
 ```
 
 > On .NET 10, `dotnet new sln` emits `.slnx`; `MSBuildWorkspace` needs the classic `.sln`.
@@ -208,9 +256,10 @@ var pipeline = new SummaryPipeline(graph, new LlmSummarizer(client, "gpt-4o-mini
 await pipeline.RunAsync();
 ```
 
-`PromptBuilder` produces the grounded prompt; `LlmSummarizer` parses citations and the
-`Concept:` line. The LLM path is verified offline in tests with a stub `IChatClient` and a
-fake `HttpMessageHandler`, so no network or key is needed to run CI.
+`PromptBuilder` produces the grounded prompt; `LlmSummarizer` parses the closing
+`Evidence: [id], [id]` line into the summary's citations and the `Concept:` line into a domain
+concept. The LLM path is verified offline in tests with a stub `IChatClient` and a fake
+`HttpMessageHandler`, so no network or key is needed to run CI.
 
 ### OpenRouter
 
@@ -252,6 +301,47 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force   # Windows de
 
 `-Scope Process` affects only that window, needs no administrator rights, and reverts when the
 window closes.
+
+---
+
+## Cost and speed
+
+A full pass over this repo is 189 symbols x 4 layers = **756 model calls**. Three things keep that
+affordable, and keep it from being spent twice.
+
+**Calls run concurrently.** These are HTTP waits, so the ceiling is latency rather than CPU — a
+*stronger* model would be slower here, since larger models generate more slowly. Work is planned
+serially (every graph read happens up front) and the calls then run with bounded parallelism; only
+the graph writes are serialised. Measured on 120 calls:
+
+| `--concurrency` | 1 | 4 | **8** (default) | 16 |
+|---|---|---|---|---|
+| wall clock | 36.2s | 9.1s | 4.6s | 2.5s |
+
+Near-linear, so provider rate limits become the real ceiling. `--concurrency 1` restores strictly
+sequential behaviour for endpoints that throttle (429s surface as `failed=N`, and a re-run picks up
+only what is missing).
+
+**An interrupted run resumes instead of re-paying.** Progress is reported per symbol with elapsed
+time and an ETA, and the graph is checkpointed every 25 symbols — so killing a run mid-flight keeps
+what was already paid for. Re-running **without** `--force` skips summaries whose hash and prompt
+version already match and continues where it stopped. `--limit N` bounds a live run to a handful of
+symbols, so "is the provider configured?" and "is the output any good?" cost tens of calls, not
+thousands.
+
+**Embeddings are batched and reused.** The `/embeddings` endpoint takes an array, so summaries go
+several per request, and every stored vector records a hash of the text it was built from:
+
+| | requests |
+|---|---|
+| 426 summaries, one request each | 426 |
+| 426 summaries, batched | **7** |
+| unchanged re-run | **0** |
+| one summary edited | **1** |
+
+A batch the endpoint rejects (too many inputs, or one input over a per-request limit) is **halved and
+retried** rather than lost, degrading to one call per text instead of failing the whole batch. Vectors
+are pruned rather than cleared, so nothing still valid is thrown away.
 
 ---
 
@@ -337,13 +427,6 @@ Tools (ids are always echoed so the model can chain calls):
 
 A missing index is reported as an actionable message from the tool, not a server crash.
 
-> Embeddings are batched and reused. The `/embeddings` endpoint takes an array, so several
-> summaries go per request, and each stored vector records a hash of the text it was built from.
-> A re-run therefore re-embeds only what actually changed — editing one summary costs one call,
-> and an unchanged index costs none. A batch the provider rejects (too many inputs, one input over
-> a per-request limit) is **halved and retried** rather than lost, degrading to one call per text
-> instead of failing 64 summaries at once.
-
 > Embedding provenance matters: `summarize` writes `embeddings.meta.json` recording which
 > provider produced the vectors. The server only uses vectors whose provider matches (and whose
 > dimensions agree) — otherwise it silently falls back to lexical search rather than comparing
@@ -390,8 +473,9 @@ offline guarantee.
 - **Finer-grained incremental indexing**: today the manifest is checked per tree but Roslyn
   still re-resolves the whole compilation on change; restricting extraction to changed syntax
   trees is the next optimization (partial-class members spanning files are the hard case).
-- **LLM concept extraction**: feed the Domain summaries' `ConceptName` into
-  `DomainConceptExtractor` to replace the name heuristic with real modeling.
+- **LLM-written rollups**: rollups are synthesized locally from children's summaries today (still
+  the weakest text in the corpus). They already track the prompt version and the producer, so an LLM
+  rollup pass slots in as another producer without touching the invalidation logic.
 
 ---
 
@@ -402,7 +486,14 @@ offline guarantee.
   are themselves in the index, so framework members do not show up as usages.
 - Edges to external/framework types point at ids with no node in the graph; queries skip
   them. Creating placeholder nodes for framework types is a deliberate non-goal so far.
-- The domain concept extractor is heuristic, not semantic.
+- Domain concepts have two producers: the heuristic type-name extractor (confidence 0.4, filling
+  in symbols nothing else modelled) and the model's `Concept:` line. The heuristic still runs as a
+  fallback, so the concept vocabulary is not uniformly model-derived.
+- Citations are stored as written and not all of them join to a graph node: **94.3% resolve** on the
+  LLM index here. The rest are overwhelmingly methods cited without their parameter list where
+  overloads genuinely exist, so resolving them would mean guessing which overload was meant.
+  `reparse-citations` corrects only the deterministic cases — a wrong `M:`/`T:`/`P:` prefix when
+  exactly one node answers to the name.
 - The incremental path re-walks changed files only; a symbol renamed or deleted there can leave
   incoming edges from untouched files stale. This is detected and reported, not silently ignored.
 - MSBuild solution loading still dominates indexing time (≈4s of a ≈5s run on this repo), so
