@@ -14,6 +14,22 @@ public static class TestCompilation
             new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
 
     /// <summary>
+    /// A compilation whose XML doc comments are parsed, so crefs and &lt;inheritdoc/&gt; can be resolved.
+    /// DocumentationMode is set explicitly: without it the compiler discards the comments and every doc
+    /// fact silently disappears.
+    /// </summary>
+    public static CSharpCompilation CreateDocumented(string source) =>
+        CSharpCompilation.Create(
+            "DocSample",
+            new[]
+            {
+                CSharpSyntaxTree.ParseText(
+                    source, new CSharpParseOptions(documentationMode: DocumentationMode.Parse), path: "Documented.cs"),
+            },
+            References(),
+            new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
+
+    /// <summary>
     /// A compilation with the nullable context switched on or off, which is what decides whether an
     /// annotation is reported as Annotated or as oblivious (None).
     /// </summary>

@@ -160,6 +160,137 @@ public class CSharpSpecificTests
         Assert.NotEqual(before.SourceHash, after.SourceHash);
     }
 
+    private static CodeGraph IndexDocumented(string source) =>
+        new RoslynCodeIndexer().IndexCompilation(TestCompilation.CreateDocumented(source), "DocSample");
+
+    [Fact]
+    public void A_see_cref_becomes_an_edge_the_compiler_resolved()
+    {
+        var graph = IndexDocumented("""
+            public sealed class Ledger
+            {
+                /// <summary>Charges the customer. See <see cref="Refund"/>.</summary>
+                public void Charge() { }
+
+                public void Refund() { }
+            }
+            """);
+
+        var charge = Node(graph, "Charge", NodeKind.Member);
+        var refund = Node(graph, "Refund", NodeKind.Member);
+        var edge = graph.Outgoing(charge.Id, EdgeKind.References).Single(e => e.TargetId == refund.Id);
+
+        // The author stated the link, the compiler resolved it. No LLM and no heuristic is involved.
+        Assert.Equal(Provenance.Human, edge.Provenance);
+        Assert.Contains("see", edge.Evidence);
+    }
+
+    [Fact]
+    public void A_cref_left_no_hole_in_the_prose()
+    {
+        var graph = IndexDocumented("""
+            /// <summary>Wraps a <see cref="Ledger"/> for a transaction.</summary>
+            public sealed class Session
+            {
+            }
+
+            public sealed class Ledger
+            {
+            }
+            """);
+
+        // Stripping tags alone turned this into "Wraps a  for a transaction", which is what the
+        // summarizer would then have been reading.
+        Assert.Contains("Wraps a Ledger for a transaction", Node(graph, "Session", NodeKind.Type).Documentation);
+    }
+
+    [Fact]
+    public void A_type_doc_comment_contributes_edges_too()
+    {
+        // Types carry doc comments as readily as members do, and a cref on one is the same resolved fact.
+        var graph = IndexDocumented("""
+            /// <summary>Wraps a <see cref="Ledger"/> for the duration of a transaction.</summary>
+            public sealed class Session
+            {
+            }
+
+            public sealed class Ledger
+            {
+            }
+            """);
+
+        var session = Node(graph, "Session", NodeKind.Type);
+        var ledger = Node(graph, "Ledger", NodeKind.Type);
+
+        Assert.Contains(graph.Outgoing(session.Id, EdgeKind.References), e => e.TargetId == ledger.Id && e.Provenance == Provenance.Human);
+    }
+
+    [Fact]
+    public void An_exception_tag_records_the_throw_contract()
+    {
+        var graph = IndexDocumented("""
+            public sealed class Ledger
+            {
+                /// <exception cref="System.InvalidOperationException">when already closed.</exception>
+                public void Close() { }
+            }
+            """);
+
+        var close = Node(graph, "Close", NodeKind.Member);
+
+        // C# carries no symbol for "what can this throw" - it exists only in the doc comment. The fact is
+        // recorded even though System.InvalidOperationException is outside the graph and gets no edge.
+        Assert.Equal("InvalidOperationException", close.Metadata["throws"]);
+        Assert.DoesNotContain(graph.Outgoing(close.Id, EdgeKind.References), e => e.Provenance == Provenance.Human);
+    }
+
+    [Fact]
+    public void Inheritdoc_resolves_to_the_member_it_overrides()
+    {
+        var graph = IndexDocumented("""
+            public abstract class Payment
+            {
+                /// <summary>Takes the money. Idempotent for the same reference.</summary>
+                public abstract void Take();
+            }
+
+            public sealed class Card : Payment
+            {
+                /// <inheritdoc/>
+                public override void Take() { }
+            }
+            """);
+
+        var cardTake = graph.Nodes.Values.Single(n => n.Id == "M:Card.Take");
+
+        Assert.Equal("M:Payment.Take", cardTake.Metadata["inheritdocFrom"]);
+        Assert.Contains("Idempotent", cardTake.Metadata["inheritedDoc"]);
+    }
+
+    [Fact]
+    public void Inheritdoc_resolves_for_an_interface_implementation()
+    {
+        // The common shape in real C#: no override at all, just an interface member somewhere else.
+        var graph = IndexDocumented("""
+            public interface IClock
+            {
+                /// <summary>Returns the current instant, in UTC.</summary>
+                System.DateTime Now();
+            }
+
+            public sealed class Clock : IClock
+            {
+                /// <inheritdoc/>
+                public System.DateTime Now() => System.DateTime.UtcNow;
+            }
+            """);
+
+        var impl = graph.Nodes.Values.Single(n => n.Id == "M:Clock.Now");
+
+        Assert.Equal("M:IClock.Now", impl.Metadata["inheritdocFrom"]);
+        Assert.Contains("UTC", impl.Metadata["inheritedDoc"]);
+    }
+
     [Fact]
     public void No_edge_source_is_missing_from_the_graph()
     {

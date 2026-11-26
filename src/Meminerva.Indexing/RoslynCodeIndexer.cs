@@ -1,5 +1,6 @@
 using System.Runtime.CompilerServices;
 using System.Text.RegularExpressions;
+using System.Xml.Linq;
 using Meminerva.Core.Abstractions;
 using Meminerva.Core.Model;
 using Meminerva.Core.Utilities;
@@ -18,6 +19,9 @@ public sealed class RoslynCodeIndexer : ICodeIndexer
 {
     private static readonly Regex XmlTag = new(@"<[^>]+>", RegexOptions.Compiled);
     private static readonly Regex Whitespace = new(@"\s+", RegexOptions.Compiled);
+
+    /// <summary>A self-closing &lt;see cref="..."/&gt;, which carries a name but no inner text.</summary>
+    private static readonly Regex CrefTag = new(@"<(?:see|seealso)\s+cref=""([^""]+)""\s*/>", RegexOptions.Compiled);
 
     /// <summary>Index a .sln / .csproj on disk, or a directory containing exactly one of them.</summary>
     public async Task<CodeGraph> IndexAsync(string solutionOrProjectPath, IndexingOptions? options = null, CancellationToken ct = default)
@@ -330,6 +334,8 @@ public sealed class RoslynCodeIndexer : ICodeIndexer
         foreach (var attr in type.GetAttributes())
             AddAttributeEdge(graph, id, attr);
 
+        AddDocFacts(graph, node, type, options);
+
         foreach (var member in type.GetMembers())
             VisitMember(graph, member, id, options, changed);
 
@@ -446,6 +452,105 @@ public sealed class RoslynCodeIndexer : ICodeIndexer
 
         foreach (var attr in member.GetAttributes())
             AddAttributeEdge(graph, id, attr);
+
+        AddDocFacts(graph, node, member, options);
+    }
+
+    /// <summary>
+    /// The facts an author wrote in the XML doc comment, which the compiler also understands. Roslyn
+    /// hands the XML back with crefs already written as node ids, so they attach to the graph directly:
+    /// this is the only source of edges with Provenance.Human.
+    /// </summary>
+    private static void AddDocFacts(CodeGraph graph, GraphNode node, ISymbol documented, IndexingOptions options)
+    {
+        string? xml;
+        try { xml = documented.GetDocumentationCommentXml(); }
+        catch (Exception) { return; }
+        if (string.IsNullOrWhiteSpace(xml)) return;
+
+        XDocument doc;
+        try { doc = XDocument.Parse(xml); }
+        catch (System.Xml.XmlException ex)
+        {
+            // Never silent: a doc comment the parser rejects is a fact this graph does not have, and a
+            // graph that hides it looks complete when it is not.
+            graph.Diagnostics.Add($"doc comment not parsed for {node.Id}: {ex.Message}");
+            return;
+        }
+
+        var exceptions = new List<string>();
+        foreach (var element in doc.Descendants())
+        {
+            var tag = element.Name.LocalName;
+            if (tag is not ("see" or "seealso" or "exception" or "inheritdoc")) continue;
+
+            var cref = (string?)element.Attribute("cref");
+            // "!:" is what the compiler emits for a cref it could not resolve. An unresolved reference
+            // is not a fact, so it is dropped rather than recorded as a dangling id.
+            if (string.IsNullOrWhiteSpace(cref) || cref.StartsWith("!:", StringComparison.Ordinal)) continue;
+
+            graph.AddEdge(new GraphEdge
+            {
+                SourceId = node.Id,
+                TargetId = cref,
+                Kind = EdgeKind.References,
+                Provenance = Provenance.Human,
+                Evidence = $"doc <{tag}>",
+            });
+            if (tag == "exception") exceptions.Add(ShortName(cref));
+        }
+
+        if (exceptions.Count > 0)
+            node.Metadata["throws"] = string.Join(", ", exceptions.Distinct());
+
+        if (!doc.Descendants().Any(e => e.Name.LocalName == "inheritdoc")) return;
+
+        var donor = InheritedDocDonor(documented);
+        var donorXml = donor?.GetDocumentationCommentXml();
+        if (donor is null || string.IsNullOrWhiteSpace(donorXml)) return;
+
+        // The text lives on another member. Handing the summarizer the literal "<inheritdoc/>" leaves it
+        // to guess what the member promises, which is the one thing this layer must never do.
+        var donorId = SymbolIdFactory.For(donor);
+        node.Metadata["inheritdocFrom"] = donorId;
+        node.Metadata["inheritedDoc"] = SourceNormalizer.Truncate(TrimmedDoc(donorXml) ?? "", options.ExcerptLength);
+        graph.AddEdge(new GraphEdge
+        {
+            SourceId = node.Id,
+            TargetId = donorId,
+            Kind = EdgeKind.References,
+            Provenance = Provenance.Human,
+            Evidence = "doc <inheritdoc>",
+        });
+    }
+
+    /// <summary>
+    /// The member an &lt;inheritdoc/&gt; takes its text from: what this one overrides, or the interface
+    /// member it implements. Checked only when a comment actually asks for it.
+    /// </summary>
+    private static ISymbol? InheritedDocDonor(ISymbol member)
+    {
+        switch (member)
+        {
+            case IMethodSymbol { OverriddenMethod: { } overridden }: return overridden;
+            case IPropertySymbol { OverriddenProperty: { } property }: return property;
+            case IEventSymbol { OverriddenEvent: { } @event }: return @event;
+        }
+
+        var containing = member.ContainingType;
+        if (containing is null) return null;
+        foreach (var iface in containing.AllInterfaces)
+            foreach (var candidate in iface.GetMembers())
+                if (SymbolEqualityComparer.Default.Equals(containing.FindImplementationForInterfaceMember(candidate), member))
+                    return candidate;
+        return null;
+    }
+
+    private static string ShortName(string docId)
+    {
+        var text = docId.Length > 2 && docId[1] == ':' ? docId[2..] : docId;
+        var cut = text.LastIndexOf('.');
+        return cut >= 0 && cut < text.Length - 1 ? text[(cut + 1)..] : text;
     }
 
     private static void AddAttributeEdge(CodeGraph graph, string sourceId, AttributeData attr)
@@ -465,6 +570,13 @@ public sealed class RoslynCodeIndexer : ICodeIndexer
     /// </summary>
     private static void FinalizeHashes(CodeGraph graph)
     {
+        // A doc cref can name something outside the graph (a framework type), and the walk records only
+        // indexed targets for references. Doing that check here rather than while the nodes are still
+        // being built matters: a cref pointing at a member declared later in the same file would
+        // otherwise look external and be dropped.
+        if (graph.Edges.RemoveAll(e => e.Provenance == Provenance.Human && graph.Node(e.TargetId) is null) > 0)
+            graph.RebuildIndexes();
+
         foreach (var node in graph.NodesOfKind(NodeKind.Member).ToList())
         {
             var bodyHash = node.GetMeta("bodyHash") ?? "";
@@ -541,7 +653,12 @@ public sealed class RoslynCodeIndexer : ICodeIndexer
     private static string? TrimmedDoc(string? xml)
     {
         if (string.IsNullOrWhiteSpace(xml)) return null;
-        var stripped = XmlTag.Replace(xml, " ");
+
+        // A self-closing <see cref="T:X.Y"/> has no text of its own, so stripping tags alone leaves a hole
+        // in the sentence: the indexer's own class doc read "Builds a  from C# using Roslyn". The name it
+        // points at is the word the author wrote, and it is the part a reader or a summarizer needs back.
+        var named = CrefTag.Replace(xml, m => ShortName(m.Groups[1].Value));
+        var stripped = XmlTag.Replace(named, " ");
         stripped = Whitespace.Replace(stripped, " ").Trim();
         return string.IsNullOrWhiteSpace(stripped) ? null : stripped;
     }
