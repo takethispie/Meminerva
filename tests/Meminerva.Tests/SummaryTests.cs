@@ -1,3 +1,4 @@
+using Meminerva.Core.Abstractions;
 using Meminerva.Core.Model;
 using Meminerva.Indexing;
 using Meminerva.Memory;
@@ -210,6 +211,59 @@ public class SummaryTests
 
         Assert.True(upgraded.Generated > 0);
         Assert.Equal("llm:stub", graph.Summaries[$"{PlaceOrder}::{SummaryLayer.Technical}"].Model);
+    }
+
+
+    /// <summary>Measures how many calls were in flight at once, to prove they overlap.</summary>
+    private sealed class ConcurrencyProbeSummarizer : ISummarizer
+    {
+        private readonly int _delayMs;
+        private int _inFlight;
+        private int _maxObserved;
+
+        public ConcurrencyProbeSummarizer(int delayMs = 25) => _delayMs = delayMs;
+
+        public string Name => "probe";
+        public int MaxObserved => Volatile.Read(ref _maxObserved);
+
+        public async Task<SummaryResult> SummarizeAsync(SummaryRequest request, CancellationToken ct = default)
+        {
+            var now = Interlocked.Increment(ref _inFlight);
+            while (true)
+            {
+                var snapshot = Volatile.Read(ref _maxObserved);
+                if (now <= snapshot) break;
+                if (Interlocked.CompareExchange(ref _maxObserved, now, snapshot) == snapshot) break;
+            }
+
+            try { await Task.Delay(_delayMs, ct); }
+            finally { Interlocked.Decrement(ref _inFlight); }
+
+            return new SummaryResult { Text = "probe", Confidence = 0.5 };
+        }
+    }
+
+    [Fact]
+    public async Task Calls_overlap_up_to_the_configured_concurrency()
+    {
+        var probe = new ConcurrencyProbeSummarizer();
+
+        await new SummaryPipeline(Indexed(), probe)
+            .RunAsync(new SummaryPipelineOptions { MaxConcurrency = 4 });
+
+        Assert.True(probe.MaxObserved > 1, $"expected overlapping calls, saw {probe.MaxObserved} in flight");
+        Assert.True(probe.MaxObserved <= 4, $"exceeded the limit, saw {probe.MaxObserved} in flight");
+    }
+
+    [Fact]
+    public async Task Concurrency_of_one_stays_strictly_sequential()
+    {
+        var probe = new ConcurrencyProbeSummarizer();
+
+        await new SummaryPipeline(Indexed(), probe)
+            .RunAsync(new SummaryPipelineOptions { MaxConcurrency = 1 });
+
+        Assert.Equal(1, probe.MaxObserved);
     }
 
 }

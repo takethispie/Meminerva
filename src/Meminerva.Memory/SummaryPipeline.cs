@@ -34,6 +34,13 @@ public sealed class SummaryPipelineOptions
     /// on a handful of symbols instead of paying for the whole graph.
     /// </summary>
     public int MaxSymbols { get; set; }
+
+    /// <summary>
+    /// How many summariser calls to keep in flight. A model call costs latency, not CPU, so
+    /// overlapping them is the main speed-up available. 1 restores strictly sequential behaviour;
+    /// lower it if the provider rate-limits (HTTP 429 shows up as failed summaries).
+    /// </summary>
+    public int MaxConcurrency { get; set; } = 8;
 }
 
 /// <summary>Live progress, reported after every symbol so a long run is visibly alive.</summary>
@@ -70,6 +77,7 @@ public sealed class SummaryReport
 /// <summary>
 /// Drives summarization with content-hash invalidation: only symbols whose hash changed
 /// (or whose prompt version changed) are re-summarized. Rollups synthesize from children.
+/// Calls run with bounded concurrency, since a model call costs latency rather than CPU.
 /// </summary>
 public sealed class SummaryPipeline
 {
@@ -117,78 +125,137 @@ public sealed class SummaryPipeline
         // a cheaper summariser over them destroys work that cannot be regenerated for free.
         GuardAgainstOverwritingCostlyWork(targets, opts);
 
-        var processed = 0;
-
+        // Phase 1 (serial): decide the work. Every graph read happens here, which keeps the
+        // parallel phase free of concurrent dictionary access.
+        var work = new List<WorkItem>();
         foreach (var node in targets)
         {
-            ct.ThrowIfCancellationRequested();
             var ctx = _neighborhood.Build(node.Id);
+            var sourceHash = node.SourceHash ?? "";
+
             foreach (var layer in opts.Layers)
             {
                 var key = $"{node.Id}::{layer}";
-                // Model is part of the identity: without it, running the deterministic path over
-                // an LLM-summarized graph would skip nothing and silently overwrite every
-                // paid-for LLM summary with template text.
-                if (!opts.Force
-                    && _graph.Summaries.TryGetValue(key, out var existing)
-                    && existing.SourceHash == (node.SourceHash ?? "")
-                    && existing.PromptVersion == opts.PromptVersion
-                    && existing.Model == _summarizer.Name)
-                {
-                    report.Skipped++;
-                    continue;
-                }
 
-                if (_graph.Summaries.TryGetValue(key, out var previous)
-                    && !string.IsNullOrEmpty(previous.Model)
-                    && previous.Model != _summarizer.Name
-                    && previous.SourceHash == (node.SourceHash ?? ""))
+                if (_graph.Summaries.TryGetValue(key, out var existing))
                 {
-                    report.ReplacedFromDifferentProducer++;
-                }
-
-                try
-                {
-                    var result = await _summarizer.SummarizeAsync(
-                        new SummaryRequest { Target = node, Layer = layer, Context = ctx }, ct).ConfigureAwait(false);
-
-                    _graph.Summaries[key] = new SummaryNode
+                    // Model is part of the identity: an LLM-written summary is not reusable as
+                    // template output, and vice versa.
+                    if (!opts.Force
+                        && existing.SourceHash == sourceHash
+                        && existing.PromptVersion == opts.PromptVersion
+                        && existing.Model == _summarizer.Name)
                     {
-                        OwnerId = node.Id,
-                        Layer = layer,
-                        Text = result.Text,
-                        Model = _summarizer.Name,
-                        PromptVersion = opts.PromptVersion,
-                        SourceHash = node.SourceHash ?? "",
-                        GeneratedAt = DateTimeOffset.UtcNow,
-                        Confidence = result.Confidence,
-                        CitedSymbols = result.CitedSymbols,
-                    };
-                    // A summarizer's own domain modelling belongs in the graph. The deterministic
-                    // summarizer is excluded so DomainConceptExtractor stays the one heuristic authority.
-                    if (layer == SummaryLayer.Domain
-                        && result.Provenance != Provenance.Heuristic
-                        && !string.IsNullOrWhiteSpace(result.ConceptName))
-                    {
-                        DomainConceptExtractor.Record(_graph, node, result.ConceptName!, result.Provenance, result.Confidence);
+                        report.Skipped++;
+                        continue;
                     }
 
-                    report.Generated++;
+                    if (!string.IsNullOrEmpty(existing.Model)
+                        && existing.Model != _summarizer.Name
+                        && existing.SourceHash == sourceHash)
+                    {
+                        report.ReplacedFromDifferentProducer++;
+                    }
                 }
-                catch (Exception ex)
-                {
-                    report.Failed++;
-                    report.Errors.Add($"{key}: {ex.Message}");
-                    if (report.Errors.Count > 20) report.Errors.RemoveAt(0);
-                }
+
+                work.Add(new WorkItem(node, layer, ctx, key, sourceHash));
             }
+        }
 
-            processed++;
-            if (opts.FlushEvery > 0 && _flush is not null && processed % opts.FlushEvery == 0)
-                await _flush(_graph).ConfigureAwait(false);
+        // Phase 2 (parallel, bounded): the calls. Graph writes are serialised on the gate; the
+        // calls are not, because latency - not CPU - is what this costs.
+        var completed = 0;
+        var gate = new SemaphoreSlim(1, 1);
 
-            _progress?.Invoke(new SummaryProgress(
-                processed, targets.Count, sw.Elapsed, report.Generated, report.Failed, report.Skipped));
+        try
+        {
+            await Parallel.ForEachAsync(
+                work,
+                new ParallelOptions
+                {
+                    MaxDegreeOfParallelism = Math.Max(1, opts.MaxConcurrency),
+                    CancellationToken = ct,
+                },
+                async (item, token) =>
+                {
+                    try
+                    {
+                        var result = await _summarizer.SummarizeAsync(
+                            new SummaryRequest { Target = item.Node, Layer = item.Layer, Context = item.Context },
+                            token).ConfigureAwait(false);
+
+                        await gate.WaitAsync(token).ConfigureAwait(false);
+                        try
+                        {
+                            _graph.Summaries[item.Key] = new SummaryNode
+                            {
+                                OwnerId = item.Node.Id,
+                                Layer = item.Layer,
+                                Text = result.Text,
+                                Model = _summarizer.Name,
+                                PromptVersion = opts.PromptVersion,
+                                SourceHash = item.SourceHash,
+                                GeneratedAt = DateTimeOffset.UtcNow,
+                                Confidence = result.Confidence,
+                                CitedSymbols = result.CitedSymbols,
+                            };
+
+                            // A summarizer's own domain modelling belongs in the graph. The
+                            // deterministic summarizer is excluded so DomainConceptExtractor stays
+                            // the single heuristic authority.
+                            if (item.Layer == SummaryLayer.Domain
+                                && result.Provenance != Provenance.Heuristic
+                                && !string.IsNullOrWhiteSpace(result.ConceptName))
+                            {
+                                DomainConceptExtractor.Record(
+                                    _graph, item.Node, result.ConceptName!, result.Provenance, result.Confidence);
+                            }
+
+                            report.Generated++;
+                        }
+                        finally
+                        {
+                            gate.Release();
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        await gate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+                        try
+                        {
+                            report.Failed++;
+                            report.Errors.Add($"{item.Key}: {ex.Message}");
+                            if (report.Errors.Count > 20) report.Errors.RemoveAt(0);
+                        }
+                        finally
+                        {
+                            gate.Release();
+                        }
+                    }
+
+                    var done = Interlocked.Increment(ref completed);
+
+                    if (opts.FlushEvery > 0 && _flush is not null && done % opts.FlushEvery == 0)
+                    {
+                        await gate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+                        try
+                        {
+                            await _flush(_graph).ConfigureAwait(false);
+                        }
+                        finally
+                        {
+                            gate.Release();
+                        }
+                    }
+
+                    // int reads are atomic, so a slightly stale count is fine for a progress line.
+                    _progress?.Invoke(new SummaryProgress(
+                        done, work.Count, sw.Elapsed, report.Generated, report.Failed, report.Skipped));
+                }).ConfigureAwait(false);
+        }
+        finally
+        {
+            gate.Dispose();
         }
 
         if (opts.IncludeRollups) GenerateRollups(opts, report);
@@ -196,6 +263,14 @@ public sealed class SummaryPipeline
         report.Elapsed = sw.Elapsed;
         return report;
     }
+
+    /// <summary>One planned summariser call, resolved serially before the parallel phase.</summary>
+    private sealed record WorkItem(
+        GraphNode Node,
+        SummaryLayer Layer,
+        NeighborhoodContext Context,
+        string Key,
+        string SourceHash);
 
     private void GuardAgainstOverwritingCostlyWork(IReadOnlyList<GraphNode> targets, SummaryPipelineOptions opts)
     {
