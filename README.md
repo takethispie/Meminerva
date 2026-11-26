@@ -55,7 +55,8 @@ Two retrieval modes, used together:
 | `Meminerva.Providers` | Real providers: OpenAI-compatible `IChatClient` + embeddings (no heavy SDK) |
 | `Meminerva.Query` | `MemoryQueryEngine`: traversal + semantic retrieval + composite query |
 | `Meminerva.Cli` | End-to-end command line: index → summarize → query |
-| `Meminerva.Tests` | xUnit: 91 tests — indexer, query, retrieval, summarization, providers, store, incremental, concurrency, grounding |
+| `Meminerva.Tests` | xUnit: 98 tests — indexer, query, retrieval, summarization, providers, store, incremental, concurrency, grounding, grading |
+| `Meminerva.Benchmark` | Side-by-side benchmark: graph+summaries context vs grep+read, graded on graph ground truth |
 
 ---
 
@@ -455,7 +456,55 @@ serve. `IReranker` is pluggable, so a cross-encoder or LLM reranker can replace 
 
 ---
 
-## Continuous integration
+## Benchmarking: with and without the memory layer
+
+`benchmarks/Meminerva.Benchmark` answers the obvious question — *is any of this worth it?* — by
+asking the same questions two ways and measuring both.
+
+| strategy | context the model receives |
+|---|---|
+| `meminerva` | compiler-derived structure plus the layered summaries for the subject, retrieved through the graph and (when configured) the vector store |
+| `grep` | keyword search over the source tree, then the matching regions read in full — what a coding agent does today |
+
+Fairness rules, because a benchmark that ignores them measures nothing:
+
+- **One model, one instruction set, one answer call per question per strategy.** The system prompt
+  is byte-identical on both sides.
+- **The same token budget** (`--context-budget`, default 4000). Otherwise this degenerates into a
+  comparison of how much context each side was willing to spend.
+- **Correctness is graded, never assumed.** Both sides must end with a machine-checkable
+  `Symbols: ...` line, and recall is scored against ground truth derived from the **compiled graph**
+  — never from a model. Tokens alone are meaningless, because answering worse always costs fewer
+  tokens. Names that exist nowhere in the graph are reported separately as `invented`.
+- **The explain family is not handed its own answer key.** It is graded on the callees it names, so
+  the structural lists are withheld from that family alone; it gets summaries and source, which is
+  the claim a summary layer actually makes.
+- **Locate questions are never traversed from their subject**, because the subject *is* the answer.
+
+Question families are generated from the graph (impact, dependencies, explain) alongside
+concept-based and curated locate questions, with the answer keys read straight off the graph's edges.
+
+### Running it
+
+Free and offline — retrieval cost only, no model calls:
+
+```bash
+dotnet run --project benchmarks/Meminerva.Benchmark -- --index .meminerva-llm --repo . --context-only
+```
+
+The full run needs an endpoint. The wrapper reads the key with hidden input and exports it to the
+child process, so it never reaches the command line or the shell history:
+
+```powershell
+.\scripts\run-benchmark.cmd
+```
+
+Per-question tokens, recall, invented names and wall clock land in `benchmark-results.json`.
+
+> The harness itself is verified offline against a stub endpoint in two modes: one that echoes the
+> symbol names it can see in the context, one that fabricates names. Echoing answers score high
+> recall; fabricated ones score zero with their inventions counted. That proves the plumbing and the
+> grader, and says nothing about model behaviour — only a live run does.
 
 `.github/workflows/ci.yml` restores, builds and tests on Ubuntu **and** Windows. The suite needs no
 API key and no network — provider paths run against a stub `IChatClient` and a fake

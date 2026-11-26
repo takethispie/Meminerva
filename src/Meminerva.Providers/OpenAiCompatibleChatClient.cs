@@ -58,7 +58,21 @@ public sealed class OpenAiCompatibleChatClient : IChatClient
             .ReadFromJsonAsync<CompletionDto>(Json, cancellationToken).ConfigureAwait(false);
 
         var text = completion?.Choices?.FirstOrDefault()?.Message?.Content ?? string.Empty;
-        return new ChatResponse(new ChatMessage(ChatRole.Assistant, text));
+
+        // The provider's own usage block is the only authoritative token count; a caller that needs
+        // to reason about cost (a benchmark, a cost report) must not have to guess from characters.
+        var usage = completion?.Usage;
+        return new ChatResponse(new ChatMessage(ChatRole.Assistant, text))
+        {
+            Usage = usage is null
+                ? null
+                : new UsageDetails
+                {
+                    InputTokenCount = usage.PromptTokens,
+                    OutputTokenCount = usage.CompletionTokens,
+                    TotalTokenCount = usage.TotalTokens,
+                },
+        };
     }
 
     public async IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(
@@ -95,6 +109,13 @@ public sealed class OpenAiCompatibleChatClient : IChatClient
 
     private sealed record ChatRequest(string Model, MessageDto[] Messages, double? Temperature);
     private sealed record MessageDto(string Role, string Content);
-    private sealed record CompletionDto(ChoiceDto[]? Choices);
+    private sealed record CompletionDto(ChoiceDto[]? Choices, UsageDto? Usage);
+
+    // Explicit snake_case names: the camelCase policy would emit promptTokens and the API would
+    // silently ignore it, leaving usage null.
+    private sealed record UsageDto(
+        [property: JsonPropertyName("prompt_tokens")] long? PromptTokens,
+        [property: JsonPropertyName("completion_tokens")] long? CompletionTokens,
+        [property: JsonPropertyName("total_tokens")] long? TotalTokens);
     private sealed record ChoiceDto(MessageDto? Message);
 }

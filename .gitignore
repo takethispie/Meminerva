@@ -7,3 +7,6 @@ obj/
 .meminerva/
 .meminerva-live/
 .livecheck.*/
+
+# Benchmark output
+benchmark-results.json

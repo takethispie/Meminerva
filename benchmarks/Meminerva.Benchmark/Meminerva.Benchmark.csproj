@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <RootNamespace>Meminerva.Benchmark</RootNamespace>
+    <AssemblyName>Meminerva.Benchmark</AssemblyName>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\Meminerva.Core\Meminerva.Core.csproj" />
+    <ProjectReference Include="..\..\src\Meminerva.Storage\Meminerva.Storage.csproj" />
+    <ProjectReference Include="..\..\src\Meminerva.Memory\Meminerva.Memory.csproj" />
+    <ProjectReference Include="..\..\src\Meminerva.Query\Meminerva.Query.csproj" />
+    <ProjectReference Include="..\..\src\Meminerva.Providers\Meminerva.Providers.csproj" />
+  </ItemGroup>
+
+</Project>
