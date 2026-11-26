@@ -97,7 +97,13 @@ try
             {
                 if (ProviderFactory.TryFromEnvironment(out var chatClient, out var remoteEmbeddings) && chatClient is not null)
                 {
-                    summarizer = new LlmSummarizer(chatClient, "remote");
+                    // Record the model that actually wrote the text, not the literal "remote". Two
+                    // consequences: the artifact says which model produced it (otherwise a corpus
+                    // built with a local model is indistinguishable from one built with a paid API),
+                    // and switching models counts as switching producer, so the summaries are
+                    // regenerated instead of silently reused.
+                    var chatModel = ProviderFactory.FromEnvironment()?.ChatModel ?? "remote";
+                    summarizer = new LlmSummarizer(chatClient, chatModel);
                     if (remoteEmbeddings is not null) embedder = remoteEmbeddings;
                     Console.WriteLine("Using LLM summarizer (OpenAI-compatible endpoint).");
                 }
