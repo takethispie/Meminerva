@@ -19,7 +19,7 @@ public sealed class HashingEmbeddingProvider : IEmbeddingProvider
     public Task<float[]> EmbedAsync(string text, CancellationToken ct = default)
     {
         var vector = new float[Dim];
-        foreach (var token in Tokenize(text))
+        foreach (var token in TextTokenizer.Tokenize(text))
         {
             var hash = Hashing.Stable(token, 8);
             var index = (int)(Convert.ToUInt32(hash, 16) % Dim);
@@ -34,15 +34,4 @@ public sealed class HashingEmbeddingProvider : IEmbeddingProvider
         return Task.FromResult(vector);
     }
 
-    private static IEnumerable<string> Tokenize(string text)
-    {
-        if (string.IsNullOrWhiteSpace(text)) yield break;
-        var sb = new StringBuilder();
-        foreach (var ch in text)
-        {
-            if (char.IsLetterOrDigit(ch)) sb.Append(char.ToLowerInvariant(ch));
-            else if (sb.Length > 0) { yield return sb.ToString(); sb.Clear(); }
-        }
-        if (sb.Length > 0) yield return sb.ToString();
-    }
 }

@@ -1,5 +1,6 @@
 using Meminerva.Core.Abstractions;
 using Meminerva.Core.Model;
+using Meminerva.Memory;
 using Meminerva.Storage;
 
 namespace Meminerva.Query;
@@ -10,15 +11,21 @@ namespace Meminerva.Query;
 /// </summary>
 public sealed class MemoryQueryEngine : IMemoryQuery
 {
+    /// <summary>Candidates pulled from each retriever before fusion and reranking.</summary>
+    private const int CandidatePool = 50;
+
     private readonly CodeGraph _graph;
     private readonly VectorMemoryStore? _vectors;
     private readonly IEmbeddingProvider? _embeddings;
+    private readonly IReranker _reranker;
 
-    public MemoryQueryEngine(CodeGraph graph, VectorMemoryStore? vectors = null, IEmbeddingProvider? embeddings = null)
+    public MemoryQueryEngine(CodeGraph graph, VectorMemoryStore? vectors = null,
+        IEmbeddingProvider? embeddings = null, IReranker? reranker = null)
     {
         _graph = graph;
         _vectors = vectors;
         _embeddings = embeddings;
+        _reranker = reranker ?? new HeuristicReranker(graph);
     }
 
     public CodeGraph Graph => _graph;
@@ -72,36 +79,71 @@ public sealed class MemoryQueryEngine : IMemoryQuery
     public IReadOnlyList<GraphNode> GetConcepts(string symbolId) =>
         Targets(_graph.Outgoing(symbolId).Where(e => e.Kind is EdgeKind.ImplementsConcept or EdgeKind.InvokesConcept));
 
-    public IReadOnlyList<SummaryHit> SearchSummaries(string query, int limit = 5, SummaryLayer? layer = null)
+    /// <summary>Lexical (BM25) search over summaries; no embeddings required.</summary>
+    public IReadOnlyList<SummaryHit> SearchSummaries(string query, int limit = 5, SummaryLayer? layer = null) =>
+        _reranker.Rerank(query, Lexical(query, CandidatePool, layer), limit);
+
+    /// <summary>
+    /// Hybrid retrieval: BM25 and vector results are fused with reciprocal rank fusion and then
+    /// reranked. Neither retriever suffices alone - BM25 pins exact identifiers, embeddings catch
+    /// paraphrases - and RRF sidesteps normalising incomparable score scales.
+    /// </summary>
+    public async Task<IReadOnlyList<SummaryHit>> SearchSummariesAsync(string query, int limit = 5, SummaryLayer? layer = null, CancellationToken ct = default)
     {
-        var tokens = query.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-        if (tokens.Length == 0) return Array.Empty<SummaryHit>();
-        return _graph.Summaries.Values
+        var lexical = Lexical(query, CandidatePool, layer);
+
+        if (_vectors is null || _embeddings is null || _vectors.Count == 0)
+            return _reranker.Rerank(query, lexical, limit);
+
+        var vector = await _embeddings.EmbedAsync(query, ct).ConfigureAwait(false);
+        var vectorHits = _vectors.Search(vector, CandidatePool, layer)
+            .Select(hit => new SummaryHit
+            {
+                Summary = _graph.Summaries.TryGetValue($"{hit.OwnerId}::{hit.Layer}", out var s)
+                    ? s
+                    : new SummaryNode { OwnerId = hit.OwnerId, Layer = hit.Layer },
+                Score = hit.Score,
+            })
+            .ToList();
+
+        return _reranker.Rerank(query, Fuse(lexical, vectorHits), limit);
+    }
+
+    private IReadOnlyList<SummaryHit> Lexical(string query, int top, SummaryLayer? layer)
+    {
+        var documents = _graph.Summaries.Values
             .Where(s => layer is null || s.Layer == layer)
-            .Select(s => new SummaryHit { Summary = s, Score = LexicalScore(s.Text, tokens) })
-            .Where(h => h.Score > 0)
-            .OrderByDescending(h => h.Score)
-            .Take(limit)
+            .Where(s => !string.IsNullOrWhiteSpace(s.Text))
+            .Select(s => (s.Key, s.Text))
+            .ToList();
+
+        return Bm25.Rank(query, documents, top)
+            .Select(r => new SummaryHit { Summary = _graph.Summaries[r.Key], Score = r.Score })
             .ToList();
     }
 
-    public async Task<IReadOnlyList<SummaryHit>> SearchSummariesAsync(string query, int limit = 5, SummaryLayer? layer = null, CancellationToken ct = default)
+    /// <summary>Reciprocal rank fusion; k = 60 as in the original RRF paper.</summary>
+    private static List<SummaryHit> Fuse(params IReadOnlyList<SummaryHit>[] lists)
     {
-        if (_vectors is not null && _embeddings is not null && _vectors.Count > 0)
+        const int k = 60;
+        var fused = new Dictionary<string, (SummaryNode Node, double Score)>(StringComparer.Ordinal);
+
+        foreach (var list in lists)
         {
-            var vector = await _embeddings.EmbedAsync(query, ct).ConfigureAwait(false);
-            return _vectors.Search(vector, limit, layer)
-                .Select(hit => new SummaryHit
-                {
-                    Summary = _graph.Summaries.TryGetValue($"{hit.OwnerId}::{hit.Layer}", out var s)
-                        ? s
-                        : new SummaryNode { OwnerId = hit.OwnerId, Layer = hit.Layer },
-                    Score = hit.Score,
-                })
-                .ToList();
+            for (int rank = 0; rank < list.Count; rank++)
+            {
+                var hit = list[rank];
+                var contribution = 1.0 / (k + rank + 1);
+                fused[hit.Summary.Key] = fused.TryGetValue(hit.Summary.Key, out var existing)
+                    ? (existing.Node, existing.Score + contribution)
+                    : (hit.Summary, contribution);
+            }
         }
 
-        return SearchSummaries(query, limit, layer);
+        return fused.Values
+            .OrderByDescending(x => x.Score)
+            .Select(x => new SummaryHit { Summary = x.Node, Score = x.Score })
+            .ToList();
     }
 
     public async Task<RetrievalResult> QueryAsync(string question, int hops = 1, int limit = 5, CancellationToken ct = default)
@@ -195,26 +237,4 @@ public sealed class MemoryQueryEngine : IMemoryQuery
             .Where(n => n is not null).Select(n => n!)
             .DistinctBy(n => n.Id).ToList();
 
-    private static double LexicalScore(string text, string[] tokens)
-    {
-        if (string.IsNullOrWhiteSpace(text)) return 0;
-        double score = 0;
-        foreach (var token in tokens)
-        {
-            var count = CountOccurrences(text, token);
-            if (count > 0) score += 1 + Math.Log(count);
-        }
-        return score;
-    }
-
-    private static int CountOccurrences(string haystack, string needle)
-    {
-        int count = 0, index = 0;
-        while ((index = haystack.IndexOf(needle, index, StringComparison.OrdinalIgnoreCase)) >= 0)
-        {
-            count++;
-            index += needle.Length;
-        }
-        return count;
-    }
 }
