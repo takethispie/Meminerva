@@ -9,7 +9,10 @@ namespace Meminerva.Memory;
 public sealed class SummaryPipelineOptions
 {
     // Bump whenever the prompt/grounding changes so existing summaries are seen as stale.
-    public string PromptVersion { get; set; } = "v3";
+    // v4: the Domain instruction no longer presents its format template as bare lines (a weak model
+    //     continued that block instead of answering, in 2.4% of summaries), and answers are normalized
+    //     before being stored, so every existing summary is potentially polluted and worth redoing.
+    public string PromptVersion { get; set; } = "v4";
     public IReadOnlyList<SummaryLayer> Layers { get; set; } = new[]
     {
         SummaryLayer.Technical, SummaryLayer.Implementation, SummaryLayer.Domain, SummaryLayer.Role,

@@ -30,7 +30,11 @@ public sealed class LlmSummarizer : ISummarizer
         };
 
         var response = await _client.GetResponseAsync(messages, cancellationToken: ct).ConfigureAwait(false);
-        var text = response.Text ?? string.Empty;
+
+        // Normalize before the text becomes part of the graph: a model that opens by reproducing the
+        // prompt would otherwise store instruction prose as the summary - and a rollup keeps the first
+        // 200 characters of the first six member summaries, so it would spread to the type layer too.
+        var text = PromptBuilder.NormalizeAnswer(response.Text ?? string.Empty);
 
         return new SummaryResult
         {

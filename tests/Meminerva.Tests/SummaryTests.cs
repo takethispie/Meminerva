@@ -444,19 +444,22 @@ public class SummaryTests
         // The exact state the bug left behind: a rollup written by an early run, before its members
         // had summaries. It carries the type's own source hash, which does not move when a member is
         // summarized, so the old guard treated it as current forever and the stub became permanent.
+        // The pipeline's own version, so the test isolates the hash condition it is meant to pin: a
+        // hardcoded version would make it pass on a version mismatch instead of on the bug.
+        var options = new SummaryPipelineOptions();
         graph.Summaries[key] = new SummaryNode
         {
             OwnerId = orderService.Id,
             Layer = SummaryLayer.Rollup,
             Text = "OrderService (Class). No member summaries available.",
             Model = "rollup",
-            PromptVersion = "v3",
+            PromptVersion = options.PromptVersion,
             SourceHash = orderService.SourceHash ?? "",
             GeneratedAt = DateTimeOffset.UtcNow,
             Confidence = 0.5,
         };
 
-        var report = await new SummaryPipeline(graph, new DeterministicSummarizer()).RunAsync();
+        var report = await new SummaryPipeline(graph, new DeterministicSummarizer()).RunAsync(options);
 
         Assert.True(report.RollupsGenerated > 0, "the stale rollup was not rebuilt");
         Assert.DoesNotContain("No member summaries available", graph.Summaries[key].Text);
@@ -473,6 +476,90 @@ public class SummaryTests
         var second = await new SummaryPipeline(graph, new DeterministicSummarizer()).RunAsync();
 
         Assert.Equal(0, second.RollupsGenerated);
+    }
+
+    /// <summary>
+    /// The shape observed in production: the model opens by reproducing the task and the format
+    /// template, filling the placeholders in, and only then gives the description.
+    /// </summary>
+    private const string EchoedAnswer =
+        "**Task:** Describe WHAT business capability or domain concept this represents, using the " +
+        "neighborhood. Finish with these two lines, in this order:\n" +
+        "Evidence: [T], [M]\n" +
+        "Concept: Indexing Options Management\n" +
+        "\n" +
+        "**Explanation:**\n" +
+        "- The `IndexingOptions` class holds the settings that drive indexing.\n" +
+        "\n" +
+        "Evidence: [T:SampleShop.IndexingOptions]\n" +
+        "Concept: Indexing";
+
+    [Fact]
+    public void NormalizeAnswer_strips_an_echoed_prompt_and_keeps_the_payload()
+    {
+        var normalized = PromptBuilder.NormalizeAnswer(EchoedAnswer);
+
+        Assert.DoesNotContain("Describe WHAT business capability", normalized);
+        Assert.DoesNotContain("Finish with these two lines", normalized);
+        Assert.DoesNotContain("**Task:**", normalized);
+        // The template's filled-in copy must not survive: it is what a reader - and a 200-character
+        // rollup - would otherwise meet first.
+        Assert.DoesNotContain("Indexing Options Management", normalized);
+
+        Assert.Contains("holds the settings that drive indexing", normalized);
+        Assert.EndsWith("Concept: Indexing", normalized);
+    }
+
+    [Fact]
+    public void NormalizeAnswer_leaves_a_clean_answer_untouched()
+    {
+        var clean = "Charges the customer, then notifies them.\n" +
+                    "Evidence: [M:Shop.Orders.OrderService.Charge(System.Decimal)]";
+
+        Assert.Equal(clean, PromptBuilder.NormalizeAnswer(clean));
+    }
+
+    [Fact]
+    public async Task An_echoed_answer_cites_what_the_model_meant_not_the_template()
+    {
+        var graph = Indexed();
+        await new SummaryPipeline(graph, new LlmSummarizer(new StubChatClient(EchoedAnswer), "stub")).RunAsync();
+
+        var written = graph.Summaries.Values.Where(s => s.Model.StartsWith("llm")).ToList();
+        Assert.All(written, s => Assert.DoesNotContain("Describe WHAT business capability", s.Text));
+
+        var cited = written.SelectMany(s => s.CitedSymbols).Distinct().ToList();
+        Assert.Contains("T:SampleShop.IndexingOptions", cited);
+        Assert.DoesNotContain("T", cited);
+        Assert.DoesNotContain("M", cited);
+    }
+
+    [Fact]
+    public async Task The_domain_prompt_no_longer_offers_its_template_as_bare_lines()
+    {
+        var graph = Indexed();
+        var stub = new StubChatClient(EchoedAnswer);
+        await new SummaryPipeline(graph, new LlmSummarizer(stub, "stub")).RunAsync();
+
+        var user = stub.Requests.Select(m => m[1].Text ?? "").First(t => t.Contains("Domain summary"));
+
+        Assert.Contains("```text", user);                  // the required lines are fenced, not bare prose
+        Assert.Contains("Do not repeat", user);
+        Assert.EndsWith("## Your answer", user.TrimEnd()); // and the model is told where the answer starts
+    }
+
+    [Fact]
+    public void Re_parsing_a_polluted_summary_prefers_the_models_own_closing_line()
+    {
+        // Stored v3 summaries were never normalized, so re-deriving citations from them (the
+        // `reparse-citations` path) still meets the template's line first. The later line is the one
+        // the model wrote after answering.
+        var text = "Evidence: [id], [id]\nConcept: Template Name\n\nreal content\n\n" +
+                   "Evidence: [M:Shop.Orders.OrderService.Charge(System.Decimal)]\nConcept: Ordering";
+
+        Assert.Equal(new[] { "M:Shop.Orders.OrderService.Charge(System.Decimal)" },
+            PromptBuilder.ExtractCitations(text));
+        Assert.Equal("Ordering", PromptBuilder.LabelledValue(text, "Concept"));
     }
 
     [Fact]
