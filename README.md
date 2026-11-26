@@ -228,6 +228,18 @@ dotnet run --project src/Meminerva.Cli -- summarize --llm
 If you want OpenRouter for chat but a different embeddings endpoint, set
 `MEMINERVA_EMBED_BASE_URL` / `MEMINERVA_EMBED_API_KEY` independently.
 
+`scripts/use-openrouter.ps1` sets all of these for the current session, so the key never touches
+the command line or shell history. It must be **dot-sourced** (note the leading `. `) or the
+variables die with the child process:
+
+```powershell
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force   # Windows defaults to Restricted
+. .\scripts\use-openrouter.ps1
+```
+
+`-Scope Process` affects only that window, needs no administrator rights, and reverts when the
+window closes.
+
 ---
 
 ## Incremental indexing
