@@ -519,7 +519,12 @@ child process, so it never reaches the command line or the shell history:
 .\scripts\run-benchmark.cmd
 ```
 
-Per-question tokens, recall, invented names and wall clock land in `benchmark-results.json`.
+Per-question tokens, recall, invented names and wall clock land in `benchmark-results.json`. The runs
+behind the tables below are committed alongside it, so every figure in this section can be recomputed:
+`benchmark-results-big-{800,4000,4000-repeat}.json` and `benchmark-results-big-local-{800,4000}.json`
+are the 124-question sample (the `repeat` file is the identical-config cloud rerun behind the
+noise-floor figure), and the earlier `-gpu-*` and `-cloud-*` files are the 52-question sample the
+tables compare against, including the `-cloud-a` / `-cloud-b` identical pair.
 
 > The harness itself is verified offline against a stub endpoint in two modes: one that echoes the
 > symbol names it can see in the context, one that fabricates names. Echoing answers score high
