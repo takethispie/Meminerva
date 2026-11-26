@@ -19,6 +19,7 @@ var artifactDir = ".meminerva";
 var force = false;
 var incremental = false;
 var useLlm = false;
+var symbolLimit = 0;
 var positionals = new List<string>();
 
 for (int i = 1; i < args.Length; i++)
@@ -29,6 +30,7 @@ for (int i = 1; i < args.Length; i++)
         case "--force": force = true; break;
         case "--incremental": incremental = true; break;
         case "--llm": useLlm = true; break;
+        case "--limit": symbolLimit = int.Parse(args[++i]); break;
         default:
             if (!args[i].StartsWith("--")) positionals.Add(args[i]);
             break;
@@ -93,11 +95,24 @@ try
                 }
             }
 
+            // Say up front what this will cost in calls, so nobody waits blind.
+            var layerCount = new SummaryPipelineOptions().Layers.Count;
+            var symbolCount = graph.NodesOfKind(NodeKind.Member).Count() + graph.NodesOfKind(NodeKind.Type).Count();
+            if (symbolLimit > 0) symbolCount = Math.Min(symbolCount, symbolLimit);
+            Console.WriteLine($"Summarizing {symbolCount} symbols x {layerCount} layers = ~{symbolCount * layerCount} chat calls" +
+                              (symbolLimit > 0 ? $" (capped by --limit {symbolLimit})" : "") + ".");
+
             var pipeline = new SummaryPipeline(graph, summarizer,
                 flush: g => store.SaveAsync(g),
-                progress: message => Console.WriteLine($"  {message}"));
+                progress: p =>
+                {
+                    var rate = p.Elapsed.TotalSeconds > 0 ? p.Completed / p.Elapsed.TotalSeconds : 0;
+                    var remaining = rate > 0 ? TimeSpan.FromSeconds((p.Total - p.Completed) / rate) : TimeSpan.Zero;
+                    Console.WriteLine($"  [{p.Completed}/{p.Total}] {Duration(p.Elapsed)} elapsed, ~{Duration(remaining)} left" +
+                                      $"  (generated={p.Generated} failed={p.Failed})");
+                });
 
-            var report = await pipeline.RunAsync(new SummaryPipelineOptions { Force = force });
+            var report = await pipeline.RunAsync(new SummaryPipelineOptions { Force = force, MaxSymbols = symbolLimit });
             DomainConceptExtractor.Extract(graph);
 
             // Persist the summaries BEFORE the embedding step: chat calls are the expensive part
@@ -264,6 +279,9 @@ static void PrintStats(CodeGraph graph)
     }
 }
 
+static string Duration(TimeSpan value) =>
+    value.TotalHours >= 1 ? value.ToString(@"h\:mm\:ss") : value.ToString(@"m\:ss");
+
 static string Truncate(string text, int max) =>
     string.IsNullOrEmpty(text) ? "" : text.Length <= max ? text : text[..max] + "...";
 
@@ -274,7 +292,9 @@ meminerva - a code knowledge-graph memory layer for C#
 
   meminerva index <path>              Index a .sln/.csproj (or dir) into the graph
   meminerva index <path> --incremental  Reuse the previous graph when nothing changed
-  meminerva summarize [--force] [--llm] Generate summaries + concepts + embeddings
+  meminerva summarize [--force] [--llm] [--limit N]
+                                      Generate summaries + concepts + embeddings
+                                      --limit N caps the symbol count (cheap trial run)
   meminerva query "<question>"        Semantic + graph retrieval
   meminerva find <name>               Fuzzy symbol lookup
   meminerva callers <symbolId>        Who calls this

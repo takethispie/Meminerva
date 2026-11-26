@@ -20,11 +20,27 @@ public sealed class SummaryPipelineOptions
     public bool Force { get; set; }
 
     /// <summary>
-    /// Persist partial progress every N symbols. A long LLM run that fails near the end must
-    /// not throw away the calls already paid for. 0 disables.
+    /// Persist partial progress every N symbols. A long LLM run that fails near the end must not
+    /// throw away the calls already paid for. Keep this well below the symbol count: a checkpoint
+    /// that only lands after the whole run is no checkpoint at all. 0 disables.
     /// </summary>
-    public int FlushEvery { get; set; } = 100;
+    public int FlushEvery { get; set; } = 25;
+
+    /// <summary>
+    /// Summarize at most this many symbols (0 = all). Lets a first live run validate the provider
+    /// on a handful of symbols instead of paying for the whole graph.
+    /// </summary>
+    public int MaxSymbols { get; set; }
 }
+
+/// <summary>Live progress, reported after every symbol so a long run is visibly alive.</summary>
+public sealed record SummaryProgress(
+    int Completed,
+    int Total,
+    TimeSpan Elapsed,
+    int Generated,
+    int Failed,
+    int Skipped);
 
 /// <summary>Outcome of a summarization run.</summary>
 public sealed class SummaryReport
@@ -50,15 +66,15 @@ public sealed class SummaryPipeline
     private readonly ISummarizer _summarizer;
     private readonly NeighborhoodBuilder _neighborhood;
     private readonly Func<CodeGraph, Task>? _flush;
-    private readonly Action<string>? _progress;
+    private readonly Action<SummaryProgress>? _progress;
 
     /// <param name="flush">
     /// Optional hook invoked every <see cref="SummaryPipelineOptions.FlushEvery"/> symbols so a
     /// long run can persist partial progress instead of losing it to a late failure.
     /// </param>
-    /// <param name="progress">Optional progress sink.</param>
+    /// <param name="progress">Optional progress sink, invoked once per symbol.</param>
     public SummaryPipeline(CodeGraph graph, ISummarizer summarizer,
-        Func<CodeGraph, Task>? flush = null, Action<string>? progress = null)
+        Func<CodeGraph, Task>? flush = null, Action<SummaryProgress>? progress = null)
     {
         _graph = graph;
         _summarizer = summarizer;
@@ -75,6 +91,9 @@ public sealed class SummaryPipeline
 
         var targets = _graph.NodesOfKind(NodeKind.Member).ToList();
         if (opts.IncludeTypes) targets.AddRange(_graph.NodesOfKind(NodeKind.Type));
+        if (opts.MaxSymbols > 0 && targets.Count > opts.MaxSymbols)
+            targets = targets.Take(opts.MaxSymbols).ToList();
+
         var processed = 0;
 
         foreach (var node in targets)
@@ -131,10 +150,10 @@ public sealed class SummaryPipeline
 
             processed++;
             if (opts.FlushEvery > 0 && _flush is not null && processed % opts.FlushEvery == 0)
-            {
                 await _flush(_graph).ConfigureAwait(false);
-                _progress?.Invoke($"summarized {processed}/{targets.Count} symbols (progress saved)");
-            }
+
+            _progress?.Invoke(new SummaryProgress(
+                processed, targets.Count, sw.Elapsed, report.Generated, report.Failed, report.Skipped));
         }
 
         if (opts.IncludeRollups) GenerateRollups(opts, report);
