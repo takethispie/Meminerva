@@ -64,7 +64,7 @@ public sealed class RoslynCodeIndexer : ICodeIndexer
     private static async Task<CodeGraph> IndexWithMSBuildAsync(string path, IndexingOptions options, CancellationToken ct)
     {
         var graph = new CodeGraph { Root = Path.GetFullPath(path) };
-        using var workspace = MSBuildWorkspace.Create();
+        using var workspace = MSBuildWorkspace.Create(WorkspaceProperties());
 
         // Without this, a project that fails to load is silently skipped and the graph simply
         // comes back smaller - the worst failure mode, because nothing looks wrong.
@@ -131,7 +131,7 @@ public sealed class RoslynCodeIndexer : ICodeIndexer
         var symbolsBefore = IdsInFiles(graph, changed);
         DropChangedFileState(graph, changed);
 
-        using var workspace = MSBuildWorkspace.Create();
+        using var workspace = MSBuildWorkspace.Create(WorkspaceProperties());
         workspace.RegisterWorkspaceFailedHandler(e =>
             graph.Diagnostics.Add($"{e.Diagnostic.Kind}: {e.Diagnostic.Message}"));
 
@@ -627,6 +627,27 @@ public sealed class RoslynCodeIndexer : ICodeIndexer
         IFieldSymbol f => f.Type.NullableAnnotation.ToString(),
         IEventSymbol e => e.Type.NullableAnnotation.ToString(),
         _ => NullableAnnotation.None.ToString(),
+    };
+
+    /// <summary>
+    /// MSBuild global properties for the workspace.
+    /// </summary>
+    /// <remarks>
+    /// NuGet audit findings (NU1901-NU1904: a dependency with a known vulnerability) come back from the
+    /// design-time build as a project-load <em>failure</em>, so the whole project is dropped - apart
+    /// from a diagnostic, silently. On one real solution that was six projects, including its API
+    /// layer, and the graph merely looked thin. An index of symbols is not the place to enforce a
+    /// dependency policy.
+    /// <para>
+    /// Measured against that solution rather than guessed: <c>NuGetAudit=false</c> does <em>not</em>
+    /// stop it (the check is not the restore-time audit), and <c>WarningsNotAsErrors</c> does not
+    /// either. <c>MSBuildWarningsAsMessages</c> does - and unlike <c>NoWarn</c>, which <em>replaces</em>
+    /// a project's own suppression list, it leaves that list alone while demoting only these codes.
+    /// </para>
+    /// </remarks>
+    private static Dictionary<string, string> WorkspaceProperties() => new()
+    {
+        ["MSBuildWarningsAsMessages"] = "NU1901;NU1902;NU1903;NU1904",
     };
 
     private static string? FirstFile(ISymbol symbol) =>
