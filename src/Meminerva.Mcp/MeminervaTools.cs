@@ -40,22 +40,24 @@ public sealed class MeminervaTools
     [Description("Symbols that call the given symbol (its dependents). Use this for impact analysis: " +
                  "'what breaks if I change this?'. Pass an exact symbol id.")]
     public string GetCallers(
-        [Description("Exact symbol id, as returned by meminerva_find_symbol.")] string symbolId,
+        [Description("Symbol to inspect: a plain name (\"PlaceOrder\"), a name qualified by its declaring type (\"OrderService.PlaceOrder\"), or an exact id. A name matching several symbols is reported with the candidates rather than guessed at.")] string symbolId,
         [Description("How many call levels to walk (1 = direct callers).")] int depth = 1)
     {
         if (!TryEngine(out var engine, out var error)) return error;
-        return Render("callers of", symbolId, engine.GetCallers(symbolId, Math.Clamp(depth, 1, 5)));
+        if (!TryResolve(engine, symbolId, out var node, out var why)) return why;
+        return Render("callers of", node.FullName, engine.GetCallers(node.Id, Math.Clamp(depth, 1, 5)));
     }
 
     [McpServerTool(Name = "meminerva_get_callees")]
     [Description("Symbols that the given symbol calls. Use this to see what an implementation depends on. " +
                  "Pass an exact symbol id.")]
     public string GetCallees(
-        [Description("Exact symbol id, as returned by meminerva_find_symbol.")] string symbolId,
+        [Description("Symbol to inspect: a plain name (\"PlaceOrder\"), a name qualified by its declaring type (\"OrderService.PlaceOrder\"), or an exact id. A name matching several symbols is reported with the candidates rather than guessed at.")] string symbolId,
         [Description("How many call levels to walk (1 = direct callees).")] int depth = 1)
     {
         if (!TryEngine(out var engine, out var error)) return error;
-        return Render("callees of", symbolId, engine.GetCallees(symbolId, Math.Clamp(depth, 1, 5)));
+        if (!TryResolve(engine, symbolId, out var node, out var why)) return why;
+        return Render("callees of", node.FullName, engine.GetCallees(node.Id, Math.Clamp(depth, 1, 5)));
     }
 
     [McpServerTool(Name = "meminerva_get_subgraph_between")]
@@ -112,40 +114,44 @@ public sealed class MeminervaTools
     [McpServerTool(Name = "meminerva_get_implementations")]
     [Description("Types that implement the given interface, or members that override the given virtual/abstract member.")]
     public string GetImplementations(
-        [Description("Exact symbol id of the interface, base type or virtual member.")] string symbolId)
+        [Description("Symbol to inspect: a plain name (\"PlaceOrder\"), a name qualified by its declaring type (\"OrderService.PlaceOrder\"), or an exact id. A name matching several symbols is reported with the candidates rather than guessed at.")] string symbolId)
     {
         if (!TryEngine(out var engine, out var error)) return error;
-        return Render("implementations of", symbolId, engine.GetImplementations(symbolId));
+        if (!TryResolve(engine, symbolId, out var node, out var why)) return why;
+        return Render("implementations of", node.FullName, engine.GetImplementations(node.Id));
     }
 
     [McpServerTool(Name = "meminerva_get_usage")]
     [Description("Every indexed reference to a symbol: call sites, type usages and return positions. " +
                  "Broader than meminerva_get_callers.")]
     public string GetUsage(
-        [Description("Exact symbol id.")] string symbolId)
+        [Description("Symbol to inspect: a plain name (\"PlaceOrder\"), a name qualified by its declaring type (\"OrderService.PlaceOrder\"), or an exact id. A name matching several symbols is reported with the candidates rather than guessed at.")] string symbolId)
     {
         if (!TryEngine(out var engine, out var error)) return error;
-        return Render("usages of", symbolId, engine.GetUsage(symbolId));
+        if (!TryResolve(engine, symbolId, out var node, out var why)) return why;
+        return Render("usages of", node.FullName, engine.GetUsage(node.Id));
     }
 
     [McpServerTool(Name = "meminerva_get_members")]
     [Description("Members (methods, properties, fields, events) declared by a type.")]
     public string GetMembers(
-        [Description("Exact symbol id of the type.")] string typeId)
+        [Description("Symbol to inspect: a plain name (\"PlaceOrder\"), a name qualified by its declaring type (\"OrderService.PlaceOrder\"), or an exact id. A name matching several symbols is reported with the candidates rather than guessed at.")] string typeId)
     {
         if (!TryEngine(out var engine, out var error)) return error;
-        return Render("members of", typeId, engine.GetMembers(typeId));
+        if (!TryResolve(engine, typeId, out var node, out var why)) return why;
+        return Render("members of", node.FullName, engine.GetMembers(node.Id));
     }
 
     [McpServerTool(Name = "meminerva_get_neighborhood")]
     [Description("Structural context of a symbol plus its generated summaries (technical, implementation, domain, role). " +
                  "Use this to understand what a symbol does AND how it fits into the codebase.")]
     public string GetNeighborhood(
-        [Description("Exact symbol id.")] string symbolId,
+        [Description("Symbol to inspect: a plain name (\"PlaceOrder\"), a name qualified by its declaring type (\"OrderService.PlaceOrder\"), or an exact id. A name matching several symbols is reported with the candidates rather than guessed at.")] string symbolId,
         [Description("How many call levels around the symbol to include.")] int hops = 1)
     {
         if (!TryEngine(out var engine, out var error)) return error;
-        var ctx = new NeighborhoodBuilder(engine.Graph).Build(symbolId, Math.Clamp(hops, 1, 3));
+        if (!TryResolve(engine, symbolId, out var node, out var why)) return why;
+        var ctx = new NeighborhoodBuilder(engine.Graph).Build(node.Id, Math.Clamp(hops, 1, 3));
         var sb = new StringBuilder();
 
         sb.Append($"Target: {ctx.Target.Kind} {ctx.Target.FullName} [{ctx.Target.Id}]");
@@ -153,7 +159,7 @@ public sealed class MeminervaTools
         if (ctx.DeclaringType is not null) sb.Append('\n').Append($"Declared on: {ctx.DeclaringType.Name} [{ctx.DeclaringType.Id}]");
         if (ctx.Documentation is not null) sb.Append('\n').Append($"XML doc: {ctx.Documentation}");
 
-        AppendSummaries(sb, engine.Graph, symbolId);
+        AppendSummaries(sb, engine.Graph, node.Id);
 
         AppendList(sb, "Called by", ctx.Callers);
         AppendList(sb, "Calls", ctx.Callees);
@@ -268,6 +274,19 @@ public sealed class MeminervaTools
     /// Explain a reference that did not resolve. Naming every candidate is the point: the caller must be able to
     /// fix it without another round trip, and must never be handed a silent guess between two symbols.
     /// </summary>
+    /// <summary>
+    /// Resolve a symbol argument, or hand back the reason it did not resolve. Every tool that takes a symbol
+    /// goes through here so the contract is one contract: names are accepted, ids still work, and a name that
+    /// matches several symbols is reported instead of guessed between.
+    /// </summary>
+    private static bool TryResolve(MemoryQueryEngine engine, string reference, out GraphNode node, out string error)
+    {
+        var resolution = engine.ResolveSymbol(reference);
+        node = resolution.Node!;
+        error = resolution.IsResolved ? string.Empty : DescribeResolution(resolution, "symbol");
+        return resolution.IsResolved;
+    }
+
     private static string DescribeResolution(SymbolResolution resolution, string which) =>
         resolution.IsAmbiguous
             ? $"'{resolution.Reference}' ({which}) matches {resolution.Candidates.Count} symbols. Give more of " +

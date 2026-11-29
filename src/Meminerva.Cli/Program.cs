@@ -244,20 +244,33 @@ try
 
         case "callers" or "callees":
         {
-            var id = positionals.FirstOrDefault() ?? "";
             var graph = await RequireGraph(store, graphPath);
             var engine = new MemoryQueryEngine(graph);
+            var resolution = engine.ResolveSymbol(positionals.FirstOrDefault() ?? "");
+            if (!resolution.IsResolved)
+            {
+                Console.Error.WriteLine(ExplainResolution(resolution));
+                return 1;
+            }
+
+            var id = resolution.Node!.Id;
             var nodes = command == "callers" ? engine.GetCallers(id) : engine.GetCallees(id);
-            Console.WriteLine($"{command} of {id}: {nodes.Count}");
+            Console.WriteLine($"{command} of {resolution.Node.FullName}: {nodes.Count}");
             foreach (var n in nodes.Take(40)) Console.WriteLine($"  {n.Kind} {n.FullName}");
             break;
         }
 
         case "neighborhood":
         {
-            var id = positionals.FirstOrDefault() ?? "";
             var graph = await RequireGraph(store, graphPath);
-            var ctx = new NeighborhoodBuilder(graph).Build(id);
+            var resolution = new MemoryQueryEngine(graph).ResolveSymbol(positionals.FirstOrDefault() ?? "");
+            if (!resolution.IsResolved)
+            {
+                Console.Error.WriteLine(ExplainResolution(resolution));
+                return 1;
+            }
+
+            var ctx = new NeighborhoodBuilder(graph).Build(resolution.Node!.Id);
             Console.WriteLine($"Target: {ctx.Target.FullName}");
             Console.WriteLine($"Declaring type: {ctx.DeclaringType?.Name ?? "-"}");
             Console.WriteLine($"Callers: {string.Join(", ", ctx.Callers.Select(c => c.Name))}");
@@ -283,10 +296,7 @@ try
                 foreach (var (resolution, which) in new[] { (fromResolution, "from"), (toResolution, "to") })
                 {
                     if (resolution.IsResolved) continue;
-                    Console.Error.WriteLine(resolution.IsAmbiguous
-                        ? $"'{resolution.Reference}' ({which}) matches {resolution.Candidates.Count} symbols - " +
-                          $"give more of the name, or pass an id:\n{resolution.CandidateList()}"
-                        : $"No symbol matches '{resolution.Reference}' ({which}). Try: meminerva find \"{resolution.Reference}\"");
+                    Console.Error.WriteLine(ExplainResolution(resolution, which));
                 }
                 return 1;
             }
@@ -501,6 +511,20 @@ static string Duration(TimeSpan value) =>
 
 static string Truncate(string text, int max) =>
     string.IsNullOrEmpty(text) ? "" : text.Length <= max ? text : text[..max] + "...";
+
+/// <summary>
+/// One message for a reference that did not resolve, shared by every verb that takes a symbol, so wording and
+/// exit behaviour cannot drift between them. The candidate ids are the point: the caller fixes it without
+/// another round trip, and is never handed a silent choice between two symbols.
+/// </summary>
+static string ExplainResolution(SymbolResolution resolution, string which = "")
+{
+    var where = which.Length == 0 ? "" : $" ({which})";
+    return resolution.IsAmbiguous
+        ? $"'{resolution.Reference}'{where} matches {resolution.Candidates.Count} symbols - give more of the " +
+          $"name, or pass an id:\n{resolution.CandidateList()}"
+        : $"No symbol matches '{resolution.Reference}'{where}. Try: meminerva find \"{resolution.Reference}\"";
+}
 
 static void PrintHelp()
 {

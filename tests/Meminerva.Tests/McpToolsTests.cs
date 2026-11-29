@@ -60,6 +60,32 @@ public class McpToolsTests
     }
 
     [Fact]
+    public async Task Every_tool_that_takes_a_symbol_accepts_a_name()
+    {
+        var (dir, tools) = await SetupAsync();
+        try
+        {
+            // The contract is "say which symbol you mean", not "spell its documentation id": none of these
+            // should need a prior find_symbol round trip, and each must echo back the symbol it resolved to
+            // so the caller can see what it got.
+            // Render echoes the resolved symbol's display name, not its documentation id - which is the
+            // friendlier thing to read, and the id is still listed per node below the header.
+            Assert.Contains("Shop.Orders.OrderService.PlaceOrder", tools.GetCallees("PlaceOrder"));
+            Assert.Contains("Shop.Orders.OrderService.PlaceOrder", tools.GetNeighborhood("PlaceOrder"));
+            Assert.Contains("PlaceOrder", tools.GetMembers("OrderService"));
+
+            // Charge exists on both the interface and the implementation, so a bare name must NOT resolve:
+            // it comes back with the candidates, which is the whole point of not guessing.
+            var ambiguous = tools.GetCallers("Charge");
+            Assert.Contains("matches 2 symbols", ambiguous);
+            // Charge is declared on IPaymentGateway and again on OrderService, so those are the two.
+            Assert.Contains("M:Shop.Orders.IPaymentGateway.Charge", ambiguous);
+            Assert.Contains("M:Shop.Orders.OrderService.Charge", ambiguous);
+        }
+        finally { Directory.Delete(dir, recursive: true); }
+    }
+
+    [Fact]
     public async Task Get_callers_reports_dependents_for_impact_analysis()
     {
         var (dir, tools) = await SetupAsync();
