@@ -305,4 +305,38 @@ public class CSharpSpecificTests
 
         Assert.Empty(orphans);
     }
+
+    [Fact]
+    public void A_call_to_an_extension_method_lands_on_the_declaration_not_on_a_phantom_id()
+    {
+        // `text.WordCount()` binds to a *reduced* extension method. Roslyn reports a reduced method's
+        // documentation id WITHOUT its parameter list while the declaration reports one WITH it, so keying a
+        // call edge on the call-site symbol produced an id that no node carries - unqueryable by callers,
+        // callees or between. On one real solution that silently hid 76 extension-method calls.
+        var graph = new RoslynCodeIndexer().IndexCompilation(TestCompilation.Create("ExtSample", """
+            namespace Ext;
+
+            public static class Strings
+            {
+                public static int WordCount(this string text) => text.Split(' ').Length;
+            }
+
+            public class Caller
+            {
+                public int Count(string s) => s.WordCount();
+            }
+            """), "ExtSample");
+
+        var wordCount = graph.Nodes.Values.First(n => n.Name == "WordCount");
+        var callers = graph.Edges
+            .Where(e => e.Kind == EdgeKind.Calls && e.TargetId == wordCount.Id)
+            .Select(e => graph.Node(e.SourceId)?.Name)
+            .ToList();
+
+        Assert.Contains("Count", callers);
+
+        // And nothing should be pointing at a parameter-less phantom of the same method.
+        Assert.DoesNotContain(graph.Edges, e => e.TargetId == "M:Ext.Strings.WordCount");
+    }
 }
+
