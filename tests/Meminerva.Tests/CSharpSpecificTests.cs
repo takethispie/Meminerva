@@ -338,5 +338,49 @@ public class CSharpSpecificTests
         // And nothing should be pointing at a parameter-less phantom of the same method.
         Assert.DoesNotContain(graph.Edges, e => e.TargetId == "M:Ext.Strings.WordCount");
     }
+
+    [Fact]
+    public void A_call_to_a_compiler_generated_constructor_legitimately_has_no_node()
+    {
+        // `new Wallet()` on a struct that declares only `Wallet(Money)` binds to the compiler-generated
+        // parameterless constructor. Its documentation id is `M:Ns.Type.#ctor` - no parameter list - which is a
+        // DIFFERENT symbol from the declared `#ctor(Args)`, and legitimately not a node, exactly like a
+        // framework member.
+        //
+        // This is the trap in treating "an edge target with no node" as a defect: here it is correct, whereas
+        // for a reduced extension method the same *symptom* was a real bug. Two causes, one shape - diagnose
+        // the cause before "fixing" the symptom, or a heuristic that flags the first will rewrite the second.
+        var graph = new RoslynCodeIndexer().IndexCompilation(TestCompilation.Create("StructSample", """
+            namespace S;
+
+            public struct Money
+            {
+                public decimal Amount;
+            }
+
+            public struct Wallet
+            {
+                public Wallet(Money balance) => Balance = balance;
+
+                public Money Balance;
+            }
+
+            public class Caller
+            {
+                public Wallet Make() => new Wallet();
+            }
+            """), "StructSample");
+
+        // The declared constructor is a node...
+        Assert.NotNull(graph.Node("M:S.Wallet.#ctor(S.Money)"));
+
+        // ...while the call made without arguments targets the implicit one, which is not - and that is right.
+        var implicitCalls = graph.Edges
+            .Where(e => e.Kind == EdgeKind.Calls && e.TargetId == "M:S.Wallet.#ctor")
+            .ToList();
+        Assert.NotEmpty(implicitCalls);
+        Assert.Null(graph.Node("M:S.Wallet.#ctor"));
+        Assert.Contains(implicitCalls, e => graph.Node(e.SourceId)?.Name == "Make");
+    }
 }
 
