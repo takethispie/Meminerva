@@ -58,6 +58,50 @@ public sealed class MeminervaTools
         return Render("callees of", symbolId, engine.GetCallees(symbolId, Math.Clamp(depth, 1, 5)));
     }
 
+    [McpServerTool(Name = "meminerva_get_subgraph_between")]
+    [Description("The whole subgraph between two symbols: every symbol on some path from one to the other, " +
+                 "with its role (Start/End/Intermediary) and the edges among them. Answers 'how does A reach " +
+                 "B, and through what?'. Pass two exact symbol ids; returns no nodes when nothing connects them.")]
+    public string GetSubgraphBetween(
+        [Description("Exact symbol id to walk from, as returned by meminerva_find_symbol.")] string fromSymbolId,
+        [Description("Exact symbol id to walk towards.")] string toSymbolId,
+        [Description("Comma-separated edge kinds to walk, or 'all'. Defaults to 'calls', which is the " +
+                     "A calls C calls B question. Add 'contains' to start from a type instead of a method.")] string edgeKinds = "calls",
+        [Description("Hop cap. 0 means unbounded, which returns the entire subgraph.")] int maxHops = 0)
+    {
+        if (!TryEngine(out var engine, out var error)) return error;
+
+        var kinds = new List<EdgeKind>();
+        foreach (var raw in edgeKinds.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            if (raw.Equals("all", StringComparison.OrdinalIgnoreCase)) { kinds.AddRange(Enum.GetValues<EdgeKind>()); continue; }
+            if (!Enum.TryParse<EdgeKind>(raw, ignoreCase: true, out var parsed))
+                return $"Unknown edge kind '{raw}'. Known kinds: {string.Join(", ", Enum.GetNames<EdgeKind>())}, or 'all'.";
+            kinds.Add(parsed);
+        }
+
+        var subgraph = engine.GetSubgraphBetween(fromSymbolId, toSymbolId, kinds.Count > 0 ? kinds : null, maxHops);
+        var walked = string.Join(", ", subgraph.Kinds).ToLowerInvariant();
+
+        if (!subgraph.HasPath)
+            return $"No path from {fromSymbolId} to {toSymbolId} over {walked}. Nothing connects them in that " +
+                   "direction - try the other order, or edgeKinds='all'.";
+
+        var sb = new StringBuilder($"{subgraph.Nodes.Count} node{(subgraph.Nodes.Count == 1 ? "" : "s")} and " +
+                                   $"{subgraph.Edges.Count} edge{(subgraph.Edges.Count == 1 ? "" : "s")} between " +
+                                   $"{fromSymbolId} and {toSymbolId} (walked {walked}):");
+        foreach (var node in subgraph.Nodes)
+            sb.Append('\n').Append($"  {subgraph.RoleOf(node.Id)}  {node.Kind}  {node.FullName}  [{node.Id}]");
+        if (subgraph.Edges.Count > 0)
+        {
+            sb.Append('\n').Append("Edges:");
+            foreach (var edge in subgraph.Edges)
+                sb.Append('\n').Append($"  {engine.Graph.Node(edge.SourceId)?.FullName ?? edge.SourceId} -> " +
+                                        $"{engine.Graph.Node(edge.TargetId)?.FullName ?? edge.TargetId} ({edge.Kind})");
+        }
+        return sb.ToString();
+    }
+
     [McpServerTool(Name = "meminerva_get_implementations")]
     [Description("Types that implement the given interface, or members that override the given virtual/abstract member.")]
     public string GetImplementations(

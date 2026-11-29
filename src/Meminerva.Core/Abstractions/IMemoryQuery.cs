@@ -19,6 +19,12 @@ public interface IMemoryQuery
     IReadOnlyList<GraphNode> GetUsage(string symbolId);
     IReadOnlyList<GraphNode> GetConcepts(string symbolId);
 
+    /// <summary>
+    /// The whole subgraph between two symbols: every node on some path from one to the other, plus the
+    /// edges among them. Answers "how does A get to B, and through what?".
+    /// </summary>
+    PathSubgraph GetSubgraphBetween(string fromId, string toId, IReadOnlyList<EdgeKind>? kinds = null, int maxHops = 0);
+
     /// <summary>Lexical summary search (no embeddings required).</summary>
     IReadOnlyList<SummaryHit> SearchSummaries(string query, int limit = 5, SummaryLayer? layer = null);
 

@@ -79,6 +79,90 @@ public sealed class MemoryQueryEngine : IMemoryQuery
     public IReadOnlyList<GraphNode> GetConcepts(string symbolId) =>
         Targets(_graph.Outgoing(symbolId).Where(e => e.Kind is EdgeKind.ImplementsConcept or EdgeKind.InvokesConcept));
 
+    /// <summary>
+    /// The whole subgraph between two symbols: every node on some path from <paramref name="fromId"/> to
+    /// <paramref name="toId"/>, plus the edges induced by those nodes.
+    /// </summary>
+    /// <param name="kinds">
+    /// Edge kinds to walk. Defaults to <see cref="EdgeKind.Calls"/> alone - "A calls C calls B" - because
+    /// widening it silently changes the answer: with <see cref="EdgeKind.Contains"/> in play a type reaches
+    /// its own members, and with dispatch edges an interface call reaches an implementation.
+    /// </param>
+    /// <param name="maxHops">Hop cap; 0 means unbounded, which is what "the entire subgraph" means.</param>
+    /// <remarks>
+    /// A node lies on some path from A to B exactly when it is reachable from A <em>and</em> can reach B, so
+    /// the nodes are that intersection: one forward walk, one backward walk, then an intersect. Enumerating
+    /// paths instead would be exponential and buy nothing, since every path runs through exactly these nodes
+    /// and the subgraph induced by them contains every such path. Both walks are breadth-first with a visited
+    /// set, so a cycle in the call graph terminates rather than looping, and each node is expanded once.
+    /// <para>
+    /// The no-path case returns an empty <see cref="PathSubgraph.Nodes"/> rather than the two endpoints, so a
+    /// caller cannot mistake "unrelated" for "directly connected".
+    /// </para>
+    /// <para>
+    /// Asking for a symbol's path to itself is the degenerate case of the same rule and returns every node on
+    /// a cycle through it, that symbol included - not just the symbol. A caller who wants the symbol alone
+    /// should not come here.
+    /// </para>
+    /// </remarks>
+    public PathSubgraph GetSubgraphBetween(string fromId, string toId, IReadOnlyList<EdgeKind>? kinds = null, int maxHops = 0)
+    {
+        var walked = kinds is { Count: > 0 } ? kinds : new[] { EdgeKind.Calls };
+
+        var reachableFromStart = Reach(fromId, walked, forward: true, maxHops);
+        if (!reachableFromStart.Contains(toId))
+            return new PathSubgraph { FromId = fromId, ToId = toId, Kinds = walked };
+
+        var reachingEnd = Reach(toId, walked, forward: false, maxHops);
+        reachableFromStart.IntersectWith(reachingEnd);
+
+        var onPath = reachableFromStart;
+        var nodes = onPath
+            .Select(id => _graph.Node(id))
+            .OfType<GraphNode>()
+            .OrderBy(n => n.FullName, StringComparer.Ordinal)
+            .ToList();
+
+        var edges = _graph.Edges
+            .Where(e => onPath.Contains(e.SourceId) && onPath.Contains(e.TargetId) && walked.Contains(e.Kind))
+            .OrderBy(e => e.SourceId, StringComparer.Ordinal)
+            .ThenBy(e => e.TargetId, StringComparer.Ordinal)
+            .ToList();
+
+        return new PathSubgraph { FromId = fromId, ToId = toId, Kinds = walked, Nodes = nodes, Edges = edges };
+    }
+
+    /// <summary>
+    /// Breadth-first reachable set along <paramref name="kinds"/>, in either direction. Cycle-safe: a node
+    /// is expanded once, so the walk terminates on cyclic call graphs and costs one pass per reachable node.
+    /// </summary>
+    private HashSet<string> Reach(string startId, IReadOnlyList<EdgeKind> kinds, bool forward, int maxHops)
+    {
+        var seen = new HashSet<string> { startId };
+        var frontier = new List<string> { startId };
+
+        for (var hop = 0; maxHops <= 0 || hop < maxHops; hop++)
+        {
+            var next = new List<string>();
+            foreach (var id in frontier)
+            {
+                foreach (var edge in forward ? _graph.Outgoing(id) : _graph.Incoming(id))
+                {
+                    if (!kinds.Contains(edge.Kind)) continue;
+                    // A call edge records call-site -> called symbol in the direction of the call, so
+                    // walking forward follows TargetId and walking backward follows SourceId.
+                    var other = forward ? edge.TargetId : edge.SourceId;
+                    if (seen.Add(other)) next.Add(other);
+                }
+            }
+
+            if (next.Count == 0) break;
+            frontier = next;
+        }
+
+        return seen;
+    }
+
     /// <summary>Lexical (BM25) search over summaries; no embeddings required.</summary>
     public IReadOnlyList<SummaryHit> SearchSummaries(string query, int limit = 5, SummaryLayer? layer = null) =>
         _reranker.Rerank(query, Lexical(query, CandidatePool, layer), limit);

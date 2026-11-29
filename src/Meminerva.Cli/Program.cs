@@ -27,6 +27,8 @@ var outputPrice = 0.60;
 var embeddingPrice = 0.02;
 var outputTokensPerCall = 340;
 var positionals = new List<string>();
+var edgeFilter = new List<EdgeKind>();
+var maxHops = 0;
 
 for (int i = 1; i < args.Length; i++)
 {
@@ -43,6 +45,23 @@ for (int i = 1; i < args.Length; i++)
         case "--out-price": outputPrice = double.Parse(args[++i]); break;
         case "--embed-price": embeddingPrice = double.Parse(args[++i]); break;
         case "--output-tokens": outputTokensPerCall = int.Parse(args[++i]); break;
+        case "--max-hops": maxHops = int.Parse(args[++i]); break;
+        case "--edge":
+        {
+            var kind = args[++i];
+            if (kind.Equals("all", StringComparison.OrdinalIgnoreCase))
+                edgeFilter.AddRange(Enum.GetValues<EdgeKind>());
+            else if (Enum.TryParse<EdgeKind>(kind, ignoreCase: true, out var parsed))
+                edgeFilter.Add(parsed);
+            else
+            {
+                // Fail loudly: a typo'd edge kind that silently fell back to the default would answer a
+                // different question than the one asked, and the answer would look perfectly reasonable.
+                Console.Error.WriteLine($"Unknown edge kind '{kind}'. Known kinds: {string.Join(", ", Enum.GetNames<EdgeKind>())}, or 'all'.");
+                return 1;
+            }
+            break;
+        }
         default:
             if (!args[i].StartsWith("--")) positionals.Add(args[i]);
             break;
@@ -247,6 +266,35 @@ try
             break;
         }
 
+        case "between":
+        {
+            var from = positionals.ElementAtOrDefault(0) ?? "";
+            var to = positionals.ElementAtOrDefault(1) ?? "";
+            var graph = await RequireGraph(store, graphPath);
+            var walked = edgeFilter.Count > 0 ? edgeFilter : null;
+            var subgraph = new MemoryQueryEngine(graph).GetSubgraphBetween(from, to, walked, maxHops);
+
+            if (!subgraph.HasPath)
+            {
+                Console.WriteLine($"No path from {from} to {to} over {string.Join(", ", subgraph.Kinds).ToLowerInvariant()}.");
+                Console.WriteLine("Nothing connects them in that direction. Try the other order, or --edge all.");
+                break;
+            }
+
+            Console.WriteLine($"{subgraph.Nodes.Count} node{(subgraph.Nodes.Count == 1 ? "" : "s")} and " +
+                              $"{subgraph.Edges.Count} edge{(subgraph.Edges.Count == 1 ? "" : "s")} between {from} and {to}");
+            Console.WriteLine($"  walked edge kinds: {string.Join(", ", subgraph.Kinds).ToLowerInvariant()}");
+            foreach (var node in subgraph.Nodes)
+                Console.WriteLine($"  {subgraph.RoleOf(node.Id),-12} {node.Kind,-9} {node.FullName}  [{node.Id}]");
+            if (subgraph.Edges.Count > 0)
+            {
+                Console.WriteLine("  edges:");
+                foreach (var edge in subgraph.Edges)
+                    Console.WriteLine($"    {graph.Node(edge.SourceId)?.FullName ?? edge.SourceId} -> {graph.Node(edge.TargetId)?.FullName ?? edge.TargetId}  ({edge.Kind.ToString().ToLowerInvariant()})");
+            }
+            break;
+        }
+
         case "concepts":
         {
             var graph = await RequireGraph(store, graphPath);
@@ -448,6 +496,8 @@ meminerva - a code knowledge-graph memory layer for C#
   meminerva callers <symbolId>        Who calls this
   meminerva callees <symbolId>        What this calls
   meminerva neighborhood <symbolId>   Structural context of a symbol
+  meminerva between <from> <to>       Whole subgraph on some path between two symbols
+                                      [--edge <kind|all>] [--max-hops N], default calls
   meminerva concepts                  List extracted domain concepts
   meminerva stats                     Graph statistics
   meminerva estimate                  Cost preflight: calls, tokens and $ for this graph

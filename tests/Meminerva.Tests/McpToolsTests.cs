@@ -37,6 +37,30 @@ public class McpToolsTests
     }
 
     [Fact]
+    public async Task Get_subgraph_between_renders_roles_edges_and_rejects_a_typo()
+    {
+        var (dir, tools) = await SetupAsync();
+        try
+        {
+            var text = tools.GetSubgraphBetween(
+                "M:Shop.Orders.OrderService.PlaceOrder(System.Decimal)",
+                "M:Shop.Orders.OrderService.Charge(System.Decimal)");
+
+            Assert.Contains("2 nodes", text);
+            Assert.Contains("Start", text);
+            Assert.Contains("End", text);
+            Assert.Contains("->", text);
+            Assert.Contains("(Calls)", text);
+
+            // A misspelled edge kind must fail loudly: answering the default question instead would return a
+            // perfectly plausible subgraph to a different question than the one asked.
+            var typo = tools.GetSubgraphBetween("T:Shop.Orders.OrderService", "T:Shop.Orders.EmailNotifier", edgeKinds: "calss");
+            Assert.Contains("Unknown edge kind", typo);
+        }
+        finally { Directory.Delete(dir, recursive: true); }
+    }
+
+    [Fact]
     public async Task Get_callers_reports_dependents_for_impact_analysis()
     {
         var (dir, tools) = await SetupAsync();
