@@ -60,6 +60,38 @@ public sealed class MemoryQueryEngine : IMemoryQuery
         return score;
     }
 
+    /// <summary>
+    /// Resolve what a caller can reasonably type - a bare name, a name qualified by its declaring type, or an
+    /// exact id - into one symbol, or into the candidates when several tie.
+    /// </summary>
+    /// <remarks>
+    /// Tools that demand an exact documentation id push C# identifier syntax onto whoever calls them, and a
+    /// model will get it wrong the first time an argument is generic, is an overload, or arrives by name from
+    /// a question. So resolve here, once, for every surface. But resolve conservatively: an exact id wins
+    /// outright, and a name resolves only when a single symbol carries the best score. Several symbols really
+    /// can share a name - three endpoints called `Me` in one API - and quietly choosing one of them is the
+    /// plausible-wrong-answer failure this whole layer exists to avoid, so ambiguity comes back as candidates.
+    /// </remarks>
+    public SymbolResolution ResolveSymbol(string reference)
+    {
+        var wanted = reference.Trim();
+        if (wanted.Length == 0) return new SymbolResolution { Reference = reference };
+
+        // An exact id is what a previous call hands back, and is unambiguous by construction.
+        if (_graph.Node(wanted) is { } exact)
+            return new SymbolResolution { Reference = reference, Node = exact, Candidates = new[] { exact } };
+
+        var hits = FindSymbol(wanted, limit: 25);
+        if (hits.Count == 0) return new SymbolResolution { Reference = reference };
+
+        var best = hits[0].Score;
+        var tied = hits.Where(h => h.Score == best).Select(h => h.Node).ToList();
+
+        return tied.Count == 1
+            ? new SymbolResolution { Reference = reference, Node = tied[0], Candidates = tied }
+            : new SymbolResolution { Reference = reference, Candidates = tied };
+    }
+
     public IReadOnlyList<GraphNode> GetCallers(string symbolId, int depth = 1) => Traverse(symbolId, incoming: true, depth);
     public IReadOnlyList<GraphNode> GetCallees(string symbolId, int depth = 1) => Traverse(symbolId, incoming: false, depth);
 

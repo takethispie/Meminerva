@@ -42,9 +42,8 @@ public class McpToolsTests
         var (dir, tools) = await SetupAsync();
         try
         {
-            var text = tools.GetSubgraphBetween(
-                "M:Shop.Orders.OrderService.PlaceOrder(System.Decimal)",
-                "M:Shop.Orders.OrderService.Charge(System.Decimal)");
+            // Plain names, no M: syntax - the caller states what it means, not how the graph spells it.
+            var text = tools.GetSubgraphBetween("PlaceOrder", "OrderService.Charge");
 
             Assert.Contains("2 nodes", text);
             Assert.Contains("Start", text);

@@ -11,6 +11,13 @@ public interface IMemoryQuery
 {
     IReadOnlyList<SymbolSearchResult> FindSymbol(string query, int limit = 10);
 
+    /// <summary>
+    /// Resolve a caller's symbol reference - an exact id, a bare name, or a qualified name - into one symbol,
+    /// or into the tied candidates when the name is ambiguous. Tools should take references, not ids: an
+    /// interface that demands C# identifier syntax gets it wrong the first time an argument is an overload.
+    /// </summary>
+    SymbolResolution ResolveSymbol(string reference);
+
     IReadOnlyList<GraphNode> GetCallers(string symbolId, int depth = 1);
     IReadOnlyList<GraphNode> GetCallees(string symbolId, int depth = 1);
     IReadOnlyList<GraphNode> GetImplementations(string symbolId);

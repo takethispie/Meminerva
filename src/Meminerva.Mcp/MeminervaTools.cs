@@ -61,15 +61,22 @@ public sealed class MeminervaTools
     [McpServerTool(Name = "meminerva_get_subgraph_between")]
     [Description("The whole subgraph between two symbols: every symbol on some path from one to the other, " +
                  "with its role (Start/End/Intermediary) and the edges among them. Answers 'how does A reach " +
-                 "B, and through what?'. Pass two exact symbol ids; returns no nodes when nothing connects them.")]
+                 "B, and through what?'. Returns no nodes when nothing connects them.")]
     public string GetSubgraphBetween(
-        [Description("Exact symbol id to walk from, as returned by meminerva_find_symbol.")] string fromSymbolId,
-        [Description("Exact symbol id to walk towards.")] string toSymbolId,
+        [Description("Symbol to walk from. A plain name ('PlaceOrder'), a name qualified by its declaring type " +
+                     "('OrderService.PlaceOrder'), or an exact id. A name matching several symbols is reported " +
+                     "with the candidates rather than guessed at.")] string fromSymbol,
+        [Description("Symbol to walk towards. Same forms as fromSymbol.")] string toSymbol,
         [Description("Comma-separated edge kinds to walk, or 'all'. Defaults to 'calls', which is the " +
                      "A calls C calls B question. Add 'contains' to start from a type instead of a method.")] string edgeKinds = "calls",
         [Description("Hop cap. 0 means unbounded, which returns the entire subgraph.")] int maxHops = 0)
     {
         if (!TryEngine(out var engine, out var error)) return error;
+
+        var from = engine.ResolveSymbol(fromSymbol);
+        if (!from.IsResolved) return DescribeResolution(from, "fromSymbol");
+        var to = engine.ResolveSymbol(toSymbol);
+        if (!to.IsResolved) return DescribeResolution(to, "toSymbol");
 
         var kinds = new List<EdgeKind>();
         foreach (var raw in edgeKinds.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
@@ -80,16 +87,16 @@ public sealed class MeminervaTools
             kinds.Add(parsed);
         }
 
-        var subgraph = engine.GetSubgraphBetween(fromSymbolId, toSymbolId, kinds.Count > 0 ? kinds : null, maxHops);
+        var subgraph = engine.GetSubgraphBetween(from.Node!.Id, to.Node!.Id, kinds.Count > 0 ? kinds : null, maxHops);
         var walked = string.Join(", ", subgraph.Kinds).ToLowerInvariant();
 
         if (!subgraph.HasPath)
-            return $"No path from {fromSymbolId} to {toSymbolId} over {walked}. Nothing connects them in that " +
-                   "direction - try the other order, or edgeKinds='all'.";
+            return $"No path from {from.Node.FullName} to {to.Node.FullName} over {walked}. Nothing connects them " +
+                   "in that direction - try the other order, or edgeKinds='all'.";
 
         var sb = new StringBuilder($"{subgraph.Nodes.Count} node{(subgraph.Nodes.Count == 1 ? "" : "s")} and " +
                                    $"{subgraph.Edges.Count} edge{(subgraph.Edges.Count == 1 ? "" : "s")} between " +
-                                   $"{fromSymbolId} and {toSymbolId} (walked {walked}):");
+                                   $"{from.Node.FullName} and {to.Node.FullName} (walked {walked}):");
         foreach (var node in subgraph.Nodes)
             sb.Append('\n').Append($"  {subgraph.RoleOf(node.Id)}  {node.Kind}  {node.FullName}  [{node.Id}]");
         if (subgraph.Edges.Count > 0)
@@ -256,6 +263,16 @@ public sealed class MeminervaTools
         error = string.Empty;
         return true;
     }
+
+    /// <summary>
+    /// Explain a reference that did not resolve. Naming every candidate is the point: the caller must be able to
+    /// fix it without another round trip, and must never be handed a silent guess between two symbols.
+    /// </summary>
+    private static string DescribeResolution(SymbolResolution resolution, string which) =>
+        resolution.IsAmbiguous
+            ? $"'{resolution.Reference}' ({which}) matches {resolution.Candidates.Count} symbols. Give more of " +
+              $"the name, or pass one of these ids:\n{resolution.CandidateList()}"
+            : $"No symbol matches '{resolution.Reference}' ({which}). Use meminerva_find_symbol to look it up.";
 
     private static string Render(string what, string symbolId, IReadOnlyList<GraphNode> nodes)
     {

@@ -268,11 +268,33 @@ try
 
         case "between":
         {
-            var from = positionals.ElementAtOrDefault(0) ?? "";
-            var to = positionals.ElementAtOrDefault(1) ?? "";
+            // Arguments are references, not ids: a name, a name qualified by its declaring type, or an exact
+            // id. Making callers spell out `M:Ns.Type.Method(System.Args)` hands them C# identifier syntax to
+            // get wrong, and there is no reason for it - the resolver below is the same one `find` uses.
+            var fromRef = positionals.ElementAtOrDefault(0) ?? "";
+            var toRef = positionals.ElementAtOrDefault(1) ?? "";
             var graph = await RequireGraph(store, graphPath);
+            var engine = new MemoryQueryEngine(graph);
+            var fromResolution = engine.ResolveSymbol(fromRef);
+            var toResolution = engine.ResolveSymbol(toRef);
+
+            if (!fromResolution.IsResolved || !toResolution.IsResolved)
+            {
+                foreach (var (resolution, which) in new[] { (fromResolution, "from"), (toResolution, "to") })
+                {
+                    if (resolution.IsResolved) continue;
+                    Console.Error.WriteLine(resolution.IsAmbiguous
+                        ? $"'{resolution.Reference}' ({which}) matches {resolution.Candidates.Count} symbols - " +
+                          $"give more of the name, or pass an id:\n{resolution.CandidateList()}"
+                        : $"No symbol matches '{resolution.Reference}' ({which}). Try: meminerva find \"{resolution.Reference}\"");
+                }
+                return 1;
+            }
+
+            var from = fromResolution.Node!.Id;
+            var to = toResolution.Node!.Id;
             var walked = edgeFilter.Count > 0 ? edgeFilter : null;
-            var subgraph = new MemoryQueryEngine(graph).GetSubgraphBetween(from, to, walked, maxHops);
+            var subgraph = engine.GetSubgraphBetween(from, to, walked, maxHops);
 
             if (!subgraph.HasPath)
             {
