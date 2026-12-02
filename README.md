@@ -607,6 +607,12 @@ MEMINERVA_MCP_TOKEN=... \
 
 A missing index is reported as an actionable message from the tool, not a server crash.
 
+**A malformed call is not.** If a client omits a required argument or misspells one, the SDK answers
+`An error occurred invoking '<tool>'.`, and the real reason - "The arguments dictionary is missing a value for
+the required parameter 'query'" - is logged only to the server's stderr, alongside an unhandled-exception line.
+The schema from `tools/list` is therefore the authoritative contract, and the server log is where to look when a
+client sees that message; nothing else about the failure is inferable from the response.
+
 > Embedding provenance matters: `summarize` writes `embeddings.meta.json` recording which
 > provider produced the vectors. The server only uses vectors whose provider matches (and whose
 > dimensions agree) — otherwise it silently falls back to lexical search rather than comparing
