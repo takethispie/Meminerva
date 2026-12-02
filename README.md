@@ -207,16 +207,21 @@ Artifacts land in `.meminerva/` (`graph.json`, `embeddings.json`, `embeddings.me
 
 ```
 meminerva index <path> [--incremental]   Index a .sln/.csproj (or a dir) into the graph
+                                         --only <glob>    index these projects only, e.g. "Genelife.Api*"
 meminerva summarize [options]            Summaries + domain concepts + embeddings
                                          --llm            use the configured endpoint
                                          --force          regenerate everything, ignoring hashes
                                          --limit N        cap the symbol count (cheap trial run)
                                          --concurrency N  calls in flight (default 8)
+meminerva merge --out <base> <dir...>    Fold shard runs back into one graph
 meminerva query "<question>"             Semantic + graph retrieval
 meminerva find <name>                    Fuzzy symbol lookup
-meminerva callers <symbolId>             Who calls this
-meminerva callees <symbolId>             What this calls
-meminerva neighborhood <symbolId>        Structural context of a symbol
+meminerva callers <symbol>               Who calls this
+meminerva callees <symbol>               What this calls
+meminerva between <from> <to>            Every node on any path between two symbols
+                                         --edge <kind|all>  which edges may be walked (default: calls)
+                                         --max-hops N       stop after N hops
+meminerva neighborhood <symbol>          Structural context of a symbol
 meminerva concepts                       List extracted domain concepts
 meminerva stats                          Graph statistics
 meminerva estimate                       Cost preflight: calls, tokens and $ for this graph
@@ -224,6 +229,11 @@ meminerva citations [--prompt-version V] Grounding coverage: how many summaries 
 meminerva reparse-citations              Re-derive citations from stored text (no model calls)
 meminerva provider                       Show the resolved --llm config (no secrets)
 ```
+
+`<symbol>` is a bare name (`GetPlayerId`), a name qualified by its declaring type
+(`AppearanceEndpoints.Me`), or an exact document id. A name that matches several symbols is refused with
+the candidates listed rather than guessed between — three endpoints called `Me` are genuinely ambiguous, and
+a silent pick is the plausible-wrong-answer this layer exists to prevent.
 
 > On .NET 10, `dotnet new sln` emits `.slnx`; `MSBuildWorkspace` needs the classic `.sln`.
 > This repo ships a `Meminerva.sln` for that reason (`dotnet new sln --format sln`).
@@ -395,6 +405,43 @@ The first line is a real re-index after adding a project; the second is a genuin
 
 ---
 
+## Running the summaries in parallel
+
+Summarising is the expensive step (calls, not CPU), so it splits: give each worker a shard of one shared
+graph, then merge. `--shard K/N` takes a contiguous range of the id-sorted symbols, so the slices tile
+exactly — disjoint, evenly sized, and identical in every process. `--only` narrows first, by project name when
+indexing and by symbol id/name when summarising.
+
+```bash
+meminerva index . --out base                    # once, shared
+cp base/graph.json w1/ ; ... w4/                # each worker starts from the same graph
+meminerva summarize --out w1 --shard 1/4        # ... 2/4, 3/4, 4/4 in parallel
+meminerva merge --out merged w1 w2 w3 w4        # fold them back
+meminerva summarize --out merged                # one pass: rebuilds the rollups, skips everything else
+```
+
+Each worker needs its own `--out`: the summariser persists as it goes, and two writers on one graph is
+corruption rather than parallelism.
+
+What the merge takes, and nothing else:
+
+- **Summaries** only while the owner's content hash still matches — the rule the incremental path already
+  uses, and what makes parallel work safe: a worker's paid text survives exactly when the code it describes
+  has not moved since that worker ran.
+- **Concept nodes and their edges**, dropping edges whose endpoints no longer exist.
+- **Vector records by their `(owner, layer)` key.** The store is a map, not a positional array, so shard
+  vectors union cleanly.
+- **Not the rollups.** A rollup composes its children, and a shard only ever saw its own, so every shard's
+  rollup is a partial answer: they are refused and rebuilt by the single pass above. The report says how many.
+
+Structure that *disagrees* between a shard and the base is counted and reported, never resolved in favour of
+whichever directory was listed last.
+
+Verified on a small project: three shards took 4 / 4 / 5 symbols, and the merged corpus matched a single
+unsharded run exactly — same keys, same text layer for layer, same vector count, no diagnostics.
+
+---
+
 ## Storage options
 
 | Store | Use |
@@ -432,12 +479,15 @@ Client configuration (e.g. Claude Code's `.mcp.json`):
 }
 ```
 
-Tools (ids are always echoed so the model can chain calls):
+Every tool that takes a symbol accepts a bare name, a type-qualified name or an exact id — the resolved
+name and id are echoed back, so a model never has to spell a documentation id to ask a question.
+Tools:
 
 | Tool | Use |
 |---|---|
-| `meminerva_find_symbol` | resolve a fuzzy name to symbol ids — start here |
+| `meminerva_find_symbol` | fuzzy name → symbol ids, when you want to see the candidates |
 | `meminerva_get_callers` / `_callees` | dependents / dependencies (impact analysis) |
+| `meminerva_get_subgraph_between` | every node on any path between two symbols, with roles |
 | `meminerva_get_implementations` | implementers of an interface, overriders of a member |
 | `meminerva_get_usage` | every indexed reference |
 | `meminerva_get_members` | members of a type |
@@ -650,6 +700,11 @@ offline guarantee.
   are themselves in the index, so framework members do not show up as usages.
 - Edges to external/framework types point at ids with no node in the graph; queries skip
   them. Creating placeholder nodes for framework types is a deliberate non-goal so far.
+- A node-less target is not a defect by itself. `new Wallet()` on a struct that declares only
+  `Wallet(Money)` binds to the compiler-generated parameterless constructor, `M:Ns.Type.#ctor` — a
+  different symbol from the declared `#ctor(Args)`, and correctly absent from the graph. A reduced
+  extension method once produced the same shape and *was* a bug, so the distinction is pinned by a
+  test rather than assumed either way.
 - Domain concepts have two producers: the heuristic type-name extractor (confidence 0.4, filling
   in symbols nothing else modelled) and the model's `Concept:` line. The heuristic still runs as a
   fallback, so the concept vocabulary is not uniformly model-derived.
