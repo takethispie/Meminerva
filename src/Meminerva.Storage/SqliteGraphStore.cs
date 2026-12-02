@@ -64,9 +64,30 @@ CREATE INDEX IF NOT EXISTS ix_nodes_file ON nodes (source_file);
     {
         var dir = Path.GetDirectoryName(Path.GetFullPath(FilePath));
         if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-        var connection = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = FilePath, Pooling = false }.ToString());
+        var connection = new SqliteConnection(new SqliteConnectionStringBuilder
+        {
+            DataSource = FilePath,
+            // Deliberately not pooled: a pooled connection keeps the database file open, so the file can no longer
+            // be deleted, replaced or copied by a backup while the process lives. Opening a local SQLite file
+            // costs a fraction of a millisecond, which is not worth that.
+            Pooling = false,
+        }.ToString());
         connection.Open();
+        Configure(connection);
         return connection;
+    }
+
+    /// <summary>
+    /// WAL is the setting that makes one-writer/many-readers work: a checkpoint or a re-index no longer blocks the
+    /// agents reading the same file. <c>synchronous=NORMAL</c> trades a per-commit fsync for durability across a
+    /// power cut only - the database stays consistent after a process crash, which is the failure this index
+    /// actually faces. The graph is derived data, so the fsync is not worth its cost on every checkpoint.
+    /// </summary>
+    private static void Configure(SqliteConnection connection)
+    {
+        using var cmd = connection.CreateCommand();
+        cmd.CommandText = "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000; PRAGMA temp_store=MEMORY;";
+        cmd.ExecuteNonQuery();
     }
 
     /// <summary>

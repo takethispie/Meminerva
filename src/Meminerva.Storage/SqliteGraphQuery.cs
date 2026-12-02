@@ -32,9 +32,19 @@ public sealed class SqliteGraphQuery
 
     private SqliteConnection Open()
     {
-        var connection = new SqliteConnection(
-            new SqliteConnectionStringBuilder { DataSource = FilePath, Pooling = false, Mode = SqliteOpenMode.ReadOnly }.ToString());
+        var connection = new SqliteConnection(new SqliteConnectionStringBuilder
+        {
+            DataSource = FilePath,
+            Pooling = false,
+            Mode = SqliteOpenMode.ReadOnly,
+        }.ToString());
         connection.Open();
+
+        // Readers only need the timeout: journal_mode cannot be set on a read-only connection, and WAL is a
+        // property of the file that the writer already established.
+        using var cmd = connection.CreateCommand();
+        cmd.CommandText = "PRAGMA busy_timeout=5000;";
+        cmd.ExecuteNonQuery();
         return connection;
     }
 

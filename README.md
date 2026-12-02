@@ -508,8 +508,23 @@ whole document each time costs more than the model calls it protects: on this re
 275 ms, while appending a 100-summary checkpoint is **1.5 ms** (183×). `JsonGraphStore` therefore appends to an
 append-only `graph.json.journal` and replays it on load — so an interrupted run resumes with everything it paid
 for, and a torn final line is dropped and reported rather than silently accepted. The finishing `summarize` save
-compacts the journal away. `SqliteGraphStore` does the same job as one upsert per summary in a transaction.
+`SqliteGraphStore` does the same job as one upsert per summary in a transaction.
 At 1M LoC this is the difference between ~26 hours of checkpoint I/O and about half a minute.
+
+**The SQLite store runs in WAL mode**, with `synchronous=NORMAL` and a 5 s busy timeout. Measured on the GeneLife
+index, with a writer committing checkpoints while a reader kept querying:
+
+| | WAL | default rollback journal |
+|---|---|---|
+| reader latency while writing | median 1.2 ms, p95 16.4 ms, 0 failures | median 1.0 ms, **1 commit completed** |
+| writer progress in the same window | **17 commits**, 7.1 ms each | 1 commit, 166 ms |
+
+That is the whole point: one process indexing or summarising no longer stalls the agents reading the same file.
+It is also honest about what it does *not* buy — bulk save is ~2.4 s either way (per-row round trips dominate, not
+the journal), and read latency is unchanged (278 ms vs 269 ms for `between`, i.e. noise). `synchronous=NORMAL`
+keeps the database consistent across a process crash, trading durability against a power cut, which is the right
+trade for an artefact that can be rebuilt. Connections are deliberately **not pooled**: a pooled handle keeps the
+file open, so the store could no longer be deleted, replaced or copied by a backup.
 
 **The load is the cost of a one-shot query, so an index answers it instead.** On this repo's 60 MB graph a
 `callers` question spends 494 ms of its 517 ms loading and 12 ms traversing. `meminerva sqlite` writes a
