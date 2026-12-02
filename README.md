@@ -214,6 +214,7 @@ meminerva summarize [options]            Summaries + domain concepts + embedding
                                          --limit N        cap the symbol count (cheap trial run)
                                          --concurrency N  calls in flight (default 8)
 meminerva merge --out <base> <dir...>    Fold shard runs back into one graph
+meminerva sqlite                         Build graph.sqlite from the existing graph (disposable)
 meminerva query "<question>"             Semantic + graph retrieval
 meminerva find <name>                    Fuzzy symbol lookup
 meminerva callers <symbol>               Who calls this
