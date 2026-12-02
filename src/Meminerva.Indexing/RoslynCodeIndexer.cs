@@ -73,7 +73,7 @@ public sealed class RoslynCodeIndexer : ICodeIndexer
 
         var solution = await OpenAsync(workspace, path, ct).ConfigureAwait(false);
 
-        foreach (var project in solution.Projects)
+        foreach (var project in solution.Projects.Where(p => WorkPartition.Glob(options?.Projects, p.Name)))
         {
             ct.ThrowIfCancellationRequested();
             var compilation = await project.GetCompilationAsync(ct).ConfigureAwait(false);
@@ -86,10 +86,28 @@ public sealed class RoslynCodeIndexer : ICodeIndexer
             IndexCompilationCore(graph, compilation, project.Name, options);
         }
 
+        DiscloseProjectFilter(graph, solution, options);
+
         // Workspace failures repeat once per document in the failing project.
         graph.Diagnostics = graph.Diagnostics.Distinct().ToList();
         graph.RebuildIndexes();
         return graph;
+    }
+
+    /// <summary>
+    /// A filtered index is a partial index, and partial indexes have to say so. A graph that silently covers
+    /// three of nine projects makes "0 callers" and "no path" look like facts about the code rather than facts
+    /// about the index - the plausible-wrong-answer failure this layer exists to prevent.
+    /// </summary>
+    private static void DiscloseProjectFilter(CodeGraph graph, Solution solution, IndexingOptions? options)
+    {
+        if (string.IsNullOrWhiteSpace(options?.Projects)) return;
+
+        var total = solution.Projects.Count();
+        var kept = solution.Projects.Count(p => WorkPartition.Glob(options.Projects, p.Name));
+        graph.Diagnostics.Add(
+            $"PARTIAL INDEX: --only \"{options.Projects}\" selected {kept} of {total} projects. Symbols outside " +
+            "the filter are absent, so their callers, callees and paths read as missing rather than unknown.");
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -137,7 +155,7 @@ public sealed class RoslynCodeIndexer : ICodeIndexer
 
         var solution = await OpenAsync(workspace, path, ct).ConfigureAwait(false);
 
-        foreach (var project in solution.Projects)
+        foreach (var project in solution.Projects.Where(p => WorkPartition.Glob(options?.Projects, p.Name)))
         {
             ct.ThrowIfCancellationRequested();
             var compilation = await project.GetCompilationAsync(ct).ConfigureAwait(false);

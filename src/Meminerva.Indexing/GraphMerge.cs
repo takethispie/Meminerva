@@ -33,6 +33,109 @@ public static class GraphMerge
         return new GraphMergeReport(reused, dropped);
     }
 
+    private static readonly HashSet<EdgeKind> ConceptEdgeKinds = new()
+    {
+        EdgeKind.ImplementsConcept, EdgeKind.InvokesConcept, EdgeKind.Describes, EdgeKind.PartOf,
+    };
+
+    /// <summary>What a shard merge did, split into the answers a caller needs rather than one opaque count.</summary>
+    public sealed record ShardMergeReport(
+        int SummariesCarried,
+        int SummariesStale,
+        int SummariesOrphaned,
+        int ConceptNodesCarried,
+        int ConceptEdgesCarried,
+        int ConceptEdgesDropped,
+        int DivergentNodes,
+        int RollupsSkipped)
+    {
+        public override string ToString() =>
+            $"summaries carried={SummariesCarried} stale={SummariesStale} orphaned={SummariesOrphaned}; " +
+            $"conceptNodes={ConceptNodesCarried} conceptEdges={ConceptEdgesCarried} (dropped={ConceptEdgesDropped}); " +
+            $"divergentNodes={DivergentNodes}; rollupsSkipped={RollupsSkipped} (rebuilt by one more summarize pass)";
+    }
+
+    /// <summary>
+    /// Merge several shard runs (same base graph, different <see cref="WorkPartition"/>) back into
+    /// <paramref name="target"/>. Only derived artefacts are merged: the structure came from one base graph, so
+    /// every shard's copy of it ought to be identical, and where it is not that is reported rather than quietly
+    /// resolved in favour of whichever shard happened to be listed last.
+    ///
+    /// A summary is carried iff its owner still exists with the same content hash - the rule the incremental
+    /// path already uses, which is what makes parallel summarisation safe: a worker's paid text survives exactly
+    /// when the code it describes has not moved since that worker ran.
+    /// </summary>
+    public static ShardMergeReport MergeShards(CodeGraph target, IEnumerable<CodeGraph> shards)
+    {
+        int carried = 0, stale = 0, orphaned = 0, conceptNodes = 0, conceptEdges = 0, droppedEdges = 0, divergent = 0;
+        int rollupsSkipped = 0;
+        var existingEdges = target.Edges.Select(e => (e.SourceId, e.Kind, e.TargetId)).ToHashSet();
+
+        foreach (var shard in shards)
+        {
+            foreach (var summary in shard.Summaries.Values)
+            {
+                // A rollup composes its children's summaries, and a shard only ever saw its own children, so
+                // every shard's rollup is a partial answer. Refuse them all and let one pass rebuild them.
+                if (summary.Layer == SummaryLayer.Rollup)
+                {
+                    rollupsSkipped++;
+                    continue;
+                }
+
+                if (target.Node(summary.OwnerId) is null)
+                {
+                    orphaned++;
+                    continue;
+                }
+
+                if (!DescribesOwner(target, summary))
+                {
+                    stale++;
+                    continue;
+                }
+
+                target.Summaries[summary.Key] = summary;
+                carried++;
+            }
+
+            foreach (var node in shard.Nodes.Values.Where(n => n.Kind == NodeKind.DomainConcept))
+            {
+                if (target.AddNode(node)) conceptNodes++;
+            }
+
+            foreach (var edge in shard.Edges.Where(e => ConceptEdgeKinds.Contains(e.Kind)))
+            {
+                if (target.Node(edge.SourceId) is null || target.Node(edge.TargetId) is null)
+                {
+                    droppedEdges++;
+                    continue;
+                }
+
+                if (!existingEdges.Add((edge.SourceId, edge.Kind, edge.TargetId))) continue;
+                target.AddEdge(edge);
+                conceptEdges++;
+            }
+
+            foreach (var node in shard.Nodes.Values)
+            {
+                var mine = target.Node(node.Id);
+                if (mine is not null && node.Kind != NodeKind.DomainConcept && mine.SourceHash != node.SourceHash)
+                    divergent++;
+            }
+        }
+
+        if (divergent > 0)
+        {
+            target.Diagnostics.Add(
+                $"SHARD MERGE: {divergent} symbols had a different content hash in a shard than in the base graph. " +
+                "The base graph was kept - re-index and re-summarise those symbols, their shard summaries were stale.");
+        }
+
+        return new ShardMergeReport(
+            carried, stale, orphaned, conceptNodes, conceptEdges, droppedEdges, divergent, rollupsSkipped);
+    }
+
     /// <summary>
     /// Counts how prior summaries stand against a graph, without copying anything. The incremental
     /// indexer already drops what it invalidates, but it still has to say so: leaving these at zero

@@ -18,6 +18,27 @@ public sealed class VectorMemoryStore
 
     public void Clear() => _items.Clear();
 
+    /// <summary>
+    /// Take the records this store is missing from another one. The format is keyed by (owner, layer) with the
+    /// hash of the text it was embedded from, so vectors from parallel runs union cleanly - there is no
+    /// positional alignment to preserve, and no reason to throw a paid bitmap away when merging shards.
+    /// </summary>
+    public int Absorb(VectorMemoryStore other, Func<string, SummaryLayer, bool>? keep = null)
+    {
+        var present = _items.Select(i => (i.OwnerId, i.Layer)).ToHashSet();
+        var taken = 0;
+        foreach (var record in other._items)
+        {
+            if (present.Contains((record.OwnerId, record.Layer))) continue;
+            if (keep is not null && !keep(record.OwnerId, record.Layer)) continue;
+            Add(record.OwnerId, record.Layer, record.Vector, record.TextHash);
+            present.Add((record.OwnerId, record.Layer));
+            taken++;
+        }
+
+        return taken;
+    }
+
     public void Add(string ownerId, SummaryLayer layer, float[] vector, string textHash = "")
     {
         if (vector.Length == 0) return;

@@ -40,6 +40,13 @@ public sealed class SummaryPipelineOptions
     public int MaxSymbols { get; set; }
 
     /// <summary>
+    /// Which slice of the graph this run owns. Lets several processes summarise disjoint parts of one graph in
+    /// parallel - the expensive artefact is the calls, so this is the lever that turns a 7-hour run into an
+    /// hour of four.
+    /// </summary>
+    public WorkPartition Partition { get; set; } = WorkPartition.All;
+
+    /// <summary>
     /// How many summariser calls to keep in flight. A model call costs latency, not CPU, so
     /// overlapping them is the main speed-up available. 1 restores strictly sequential behaviour;
     /// lower it if the provider rate-limits (HTTP 429 shows up as failed summaries).
@@ -124,6 +131,9 @@ public sealed class SummaryPipeline
 
         var targets = _graph.NodesOfKind(NodeKind.Member).ToList();
         if (opts.IncludeTypes) targets.AddRange(_graph.NodesOfKind(NodeKind.Type));
+        if (!opts.Partition.TakesEverything)
+            targets = opts.Partition.Select(targets);
+
         if (opts.MaxSymbols > 0 && targets.Count > opts.MaxSymbols)
             targets = targets.Take(opts.MaxSymbols).ToList();
 

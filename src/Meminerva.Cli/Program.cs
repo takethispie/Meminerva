@@ -17,6 +17,8 @@ if (args.Length == 0 || args[0] is "help" or "-h" or "--help")
 var command = args[0];
 var artifactDir = ".meminerva";
 var force = false;
+string? only = null;
+int shardIndex = 0, shardCount = 1;
 var incremental = false;
 var useLlm = false;
 var symbolLimit = 0;
@@ -36,6 +38,21 @@ for (int i = 1; i < args.Length; i++)
     {
         case "--out": artifactDir = args[++i]; break;
         case "--force": force = true; break;
+        case "--only": only = args[++i]; break;
+        case "--shard":
+        {
+            var spec = args[++i];
+            var parts = spec.Split('/');
+            if (parts.Length != 2 || !int.TryParse(parts[0], out var k) || !int.TryParse(parts[1], out var n)
+                || n < 1 || k < 1 || k > n)
+            {
+                Console.Error.WriteLine($"--shard expects K/N with 1 <= K <= N (got \"{spec}\").");
+                return 1;
+            }
+            shardIndex = k - 1;
+            shardCount = n;
+            break;
+        }
         case "--incremental": incremental = true; break;
         case "--llm": useLlm = true; break;
         case "--limit": symbolLimit = int.Parse(args[++i]); break;
@@ -82,6 +99,14 @@ try
             var target = positionals.FirstOrDefault() ?? Directory.GetCurrentDirectory();
             var manifestPath = Path.Combine(artifactDir, "files.json");
 
+            if (incremental && only is not null)
+            {
+                Console.Error.WriteLine(
+                    "--only cannot be combined with --incremental: the incremental path chooses which projects to " +
+                    "touch from the file manifest, not from a filter. Index the slice into its own --out directory.");
+                return 1;
+            }
+
             if (incremental)
             {
                 Console.WriteLine($"Incremental index of {target} ...");
@@ -96,8 +121,12 @@ try
                 break;
             }
 
+            if (only is not null)
+                Console.WriteLine($"  project filter: --only \"{only}\"");
+
             Console.WriteLine($"Indexing {target} ...");
-            var graph = await new RoslynCodeIndexer().IndexAsync(target);
+            var graph = await new RoslynCodeIndexer().IndexAsync(
+                target, only is null ? null : new IndexingOptions { Projects = only });
             await store.SaveAsync(graph);
             await FileManifest.Scan(Path.GetDirectoryName(Path.GetFullPath(target)) ?? ".").SaveAsync(manifestPath);
             PrintStats(graph);
@@ -133,8 +162,16 @@ try
             }
 
             // Say up front what this will cost in calls, so nobody waits blind.
+            var partition = new WorkPartition { Only = only, ShardIndex = shardIndex, ShardCount = shardCount };
             var layerCount = new SummaryPipelineOptions().Layers.Count;
-            var symbolCount = graph.NodesOfKind(NodeKind.Member).Count() + graph.NodesOfKind(NodeKind.Type).Count();
+            var candidates = graph.NodesOfKind(NodeKind.Member).Concat(graph.NodesOfKind(NodeKind.Type)).ToList();
+            // Count what THIS run will do, not what the graph contains: a worker told "shard 2 of 4" must be
+            // able to read its own cost off the line before it starts paying for it.
+            var symbolCount = partition.Select(candidates).Count;
+            if (!partition.TakesEverything)
+                Console.WriteLine($"Partition: shard {shardIndex + 1}/{shardCount}" +
+                                  (only is null ? "" : $" of --only \"{only}\"") +
+                                  $" -> {symbolCount} of {candidates.Count} symbols");
             if (symbolLimit > 0) symbolCount = Math.Min(symbolCount, symbolLimit);
             var effectiveConcurrency = concurrency > 0 ? concurrency : new SummaryPipelineOptions().MaxConcurrency;
             Console.WriteLine($"Summarizing {symbolCount} symbols x {layerCount} layers = ~{symbolCount * layerCount} chat calls" +
@@ -151,7 +188,10 @@ try
                                       $" ~{Duration(remaining)} left  (generated={p.Generated} failed={p.Failed})");
                 });
 
-            var pipelineOptions = new SummaryPipelineOptions { Force = force, MaxSymbols = symbolLimit };
+            var pipelineOptions = new SummaryPipelineOptions
+            {
+                Force = force, MaxSymbols = symbolLimit, Partition = partition,
+            };
             if (concurrency > 0) pipelineOptions.MaxConcurrency = concurrency;
 
             var report = await pipeline.RunAsync(pipelineOptions);
@@ -333,6 +373,51 @@ try
             DomainConceptExtractor.Extract(graph);
             foreach (var concept in graph.Concepts.Values.OrderBy(c => c.Name))
                 Console.WriteLine($"  {concept.Name}: {concept.Definition}");
+            break;
+        }
+
+        case "merge":
+        {
+            var target = await RequireGraph(store, graphPath);
+            if (positionals.Count == 0)
+            {
+                Console.Error.WriteLine(
+                    "merge needs the shard directories, e.g.: meminerva merge --out base-graph-direction w1 w2 w3 w4");
+                return 1;
+            }
+
+            var shards = new List<CodeGraph>();
+            var shardVectors = new List<VectorMemoryStore>();
+            foreach (var dir in positionals)
+            {
+                var path = Path.Combine(dir, "graph.json");
+                if (!File.Exists(path))
+                {
+                    Console.Error.WriteLine($"No graph at {path} - each shard directory is the --out of a summarize run.");
+                    return 1;
+                }
+
+                shards.Add(await new JsonGraphStore(path).LoadAsync());
+                var vectors = new VectorMemoryStore();
+                await vectors.LoadAsync(Path.Combine(dir, "embeddings.json"));
+                shardVectors.Add(vectors);
+            }
+
+            var report = GraphMerge.MergeShards(target, shards);
+
+            // Persist the summaries BEFORE touching vectors, for the same reason a summarize run does: the text
+            // is what cannot be recomputed for free.
+            await store.SaveAsync(target);
+
+            var vectorsMerged = new VectorMemoryStore();
+            await vectorsMerged.LoadAsync(vectorPath);
+            var owners = target.Summaries.Values.Select(s => s.OwnerId).ToHashSet();
+            var absorbed = shardVectors.Sum(v => vectorsMerged.Absorb(v, (owner, _) => owners.Contains(owner)));
+            if (absorbed > 0) await vectorsMerged.SaveAsync(vectorPath);
+
+            Console.WriteLine($"Merged {shards.Count} shard(s) into {artifactDir}: {report}");
+            Console.WriteLine($"Summaries: {target.Summaries.Count} | vectors: {vectorsMerged.Count} (+{absorbed} from shards)");
+            Console.WriteLine("Next: run `meminerva summarize` once more to rebuild the rollups, which are partial by shard.");
             break;
         }
 
@@ -537,6 +622,20 @@ meminerva - a code knowledge-graph memory layer for C#
                                       Generate summaries + concepts + embeddings
                                       --limit N       caps the symbol count (cheap trial run)
                                       --concurrency N calls in flight (default 8, lower if rate-limited)
+
+  Parallel work on one graph - any verb above accepts:
+                                      --only <glob>   project names when indexing ("Genelife.Api*"),
+                                                      symbol ids/names when summarizing ("Genelife.Api.*")
+                                      --shard K/N     this run owns piece K of N, disjoint from the others
+                                      e.g. four workers on one graph:
+                                        summarize --only "Genelife.Api.*" --shard 1/4 --out w1
+                                        summarize --only "Genelife.Api.*" --shard 2/4 --out w2
+                                      Each worker writes its own --out directory; combine the results
+                                      afterwards instead of pointing several writers at one graph.
+  meminerva merge --out <base> <dir...>
+                                      Fold shard runs back into one graph (the --out must hold the base graph).
+                                      Carries a summary only while its owner's content hash still matches;
+                                      rebuilds nothing, so run `summarize` once afterwards for the rollups.
   meminerva query "<question>"        Semantic + graph retrieval
   meminerva find <name>               Fuzzy symbol lookup
   meminerva callers <symbolId>        Who calls this
