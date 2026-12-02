@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using Meminerva.Core.Abstractions;
 using Meminerva.Core.Model;
@@ -105,16 +106,18 @@ public sealed class SummaryPipeline
     private readonly CodeGraph _graph;
     private readonly ISummarizer _summarizer;
     private readonly NeighborhoodBuilder _neighborhood;
-    private readonly Func<CodeGraph, Task>? _flush;
+    private readonly Func<IReadOnlyList<SummaryNode>, Task>? _flush;
+    private readonly ConcurrentQueue<SummaryNode> _produced = new();
     private readonly Action<SummaryProgress>? _progress;
 
     /// <param name="flush">
-    /// Optional hook invoked every <see cref="SummaryPipelineOptions.FlushEvery"/> symbols so a
-    /// long run can persist partial progress instead of losing it to a late failure.
+    /// Optional hook invoked every <see cref="SummaryPipelineOptions.FlushEvery"/> symbols, carrying only the
+    /// summaries produced since the previous call. A checkpoint must cost what it writes, not what the graph
+    /// weighs, or the persistence spends more time than the model calls it protects.
     /// </param>
     /// <param name="progress">Optional progress sink, invoked once per symbol.</param>
     public SummaryPipeline(CodeGraph graph, ISummarizer summarizer,
-        Func<CodeGraph, Task>? flush = null, Action<SummaryProgress>? progress = null)
+        Func<IReadOnlyList<SummaryNode>, Task>? flush = null, Action<SummaryProgress>? progress = null)
     {
         _graph = graph;
         _summarizer = summarizer;
@@ -203,7 +206,7 @@ public sealed class SummaryPipeline
                         await gate.WaitAsync(token).ConfigureAwait(false);
                         try
                         {
-                            _graph.Summaries[item.Key] = new SummaryNode
+                            var produced = new SummaryNode
                             {
                                 OwnerId = item.Node.Id,
                                 Layer = item.Layer,
@@ -215,6 +218,9 @@ public sealed class SummaryPipeline
                                 Confidence = result.Confidence,
                                 CitedSymbols = result.CitedSymbols,
                             };
+
+                            _graph.Summaries[item.Key] = produced;
+                            _produced.Enqueue(produced);
 
                             // A summarizer's own domain modelling belongs in the graph. The
                             // deterministic summarizer is excluded so DomainConceptExtractor stays
@@ -256,7 +262,9 @@ public sealed class SummaryPipeline
                         await gate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
                         try
                         {
-                            await _flush(_graph).ConfigureAwait(false);
+                            var batch = new List<SummaryNode>();
+                            while (_produced.TryDequeue(out var summary)) batch.Add(summary);
+                            if (batch.Count > 0) await _flush(batch).ConfigureAwait(false);
                         }
                         finally
                         {

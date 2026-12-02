@@ -14,6 +14,10 @@ public sealed class InMemoryGraphStore : IGraphStore
         return Task.CompletedTask;
     }
 
+    /// <summary>Nothing to write: this store holds the live graph, which already has those summaries.</summary>
+    public Task AppendSummariesAsync(IReadOnlyCollection<SummaryNode> summaries, CancellationToken ct = default)
+        => Task.CompletedTask;
+
     public Task<CodeGraph?> LoadAsync(CancellationToken ct = default) => Task.FromResult(_graph);
 
     public Task<bool> ExistsAsync(CancellationToken ct = default) => Task.FromResult(_graph is not null);

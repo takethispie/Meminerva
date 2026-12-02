@@ -453,6 +453,14 @@ unsharded run exactly — same keys, same text layer for layer, same vector coun
 `SqliteGraphStore` is a drop-in `IGraphStore` for larger graphs and lets a database do the
 querying/joining. Both are exercised by the same round-trip tests.
 
+**Checkpoints append; they do not rewrite.** A long summarise run persists every 25 symbols, and rewriting the
+whole document each time costs more than the model calls it protects: on this repo's 60 MB graph a full save is
+275 ms, while appending a 100-summary checkpoint is **1.5 ms** (183×). `JsonGraphStore` therefore appends to an
+append-only `graph.json.journal` and replays it on load — so an interrupted run resumes with everything it paid
+for, and a torn final line is dropped and reported rather than silently accepted. The finishing `summarize` save
+compacts the journal away. `SqliteGraphStore` does the same job as one upsert per summary in a transaction.
+At 1M LoC this is the difference between ~26 hours of checkpoint I/O and about half a minute.
+
 ---
 
 ## Using it from a coding agent (MCP)

@@ -179,7 +179,7 @@ try
                               (symbolLimit > 0 ? $" (capped by --limit {symbolLimit})" : "") + ".");
 
             var pipeline = new SummaryPipeline(graph, summarizer,
-                flush: g => store.SaveAsync(g),
+                flush: batch => store.AppendSummariesAsync(batch),
                 progress: p =>
                 {
                     var rate = p.Elapsed.TotalSeconds > 0 ? p.Completed / p.Elapsed.TotalSeconds : 0;

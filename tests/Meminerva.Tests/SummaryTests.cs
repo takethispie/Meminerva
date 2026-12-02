@@ -152,15 +152,30 @@ public class SummaryTests
     public async Task Pipeline_checkpoints_partial_progress()
     {
         var graph = Indexed();
-        var flushes = 0;
+        var batches = new List<int>();
+        var persisted = new List<string>();
 
         var pipeline = new SummaryPipeline(graph, new DeterministicSummarizer(),
-            flush: _ => { flushes++; return Task.CompletedTask; });
+            flush: batch =>
+            {
+                batches.Add(batch.Count);
+                persisted.AddRange(batch.Select(s => s.Key));
+                return Task.CompletedTask;
+            });
 
         await pipeline.RunAsync(new SummaryPipelineOptions { FlushEvery = 1 });
 
-        // A long run must be able to persist what it has already paid for.
-        Assert.True(flushes > 0, "expected the flush hook to be called");
+        // A long run must be able to persist what it has already paid for...
+        Assert.NotEmpty(batches);
+
+        // ...and each checkpoint must cost what it writes, not what the graph weighs: the batches together are
+        // exactly the corpus produced, so nothing is written twice and nothing is left out. Rollups are the
+        // exception by design - they are composed after the parallel phase from the member summaries, so they
+        // ride the final full save instead of being checkpointed one at a time.
+        var generated = graph.Summaries.Values.Where(s => s.Layer != SummaryLayer.Rollup).ToList();
+        Assert.Equal(generated.Count, persisted.Count);
+        Assert.Equal(generated.Count, persisted.Distinct().Count());
+        Assert.All(batches, n => Assert.True(n <= generated.Count));
     }
 
 

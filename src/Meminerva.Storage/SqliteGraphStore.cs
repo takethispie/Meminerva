@@ -69,6 +69,38 @@ CREATE INDEX IF NOT EXISTS ix_nodes_file ON nodes (source_file);
         return connection;
     }
 
+    /// <summary>
+    /// One upsert per summary in a single transaction. This is the case a relational store is good at: a
+    /// checkpoint costs what it writes, not what the whole graph weighs.
+    /// </summary>
+    public async Task AppendSummariesAsync(IReadOnlyCollection<SummaryNode> summaries, CancellationToken ct = default)
+    {
+        if (summaries.Count == 0) return;
+
+        await using var connection = Open();
+        await ExecuteAsync(connection, Schema, ct);
+        await using var transaction = connection.BeginTransaction();
+
+        foreach (var summary in summaries)
+        {
+            await using var cmd = connection.CreateCommand();
+            cmd.Transaction = transaction;
+            cmd.CommandText = "INSERT OR REPLACE INTO summaries VALUES ($owner,$layer,$text,$model,$pv,$hash,$at,$conf,$cited);";
+            cmd.Parameters.AddWithValue("$owner", summary.OwnerId);
+            cmd.Parameters.AddWithValue("$layer", (int)summary.Layer);
+            cmd.Parameters.AddWithValue("$text", summary.Text);
+            cmd.Parameters.AddWithValue("$model", summary.Model);
+            cmd.Parameters.AddWithValue("$pv", summary.PromptVersion);
+            cmd.Parameters.AddWithValue("$hash", summary.SourceHash);
+            cmd.Parameters.AddWithValue("$at", summary.GeneratedAt.ToString("O"));
+            cmd.Parameters.AddWithValue("$conf", summary.Confidence);
+            cmd.Parameters.AddWithValue("$cited", JsonSerializer.Serialize(summary.CitedSymbols));
+            await cmd.ExecuteNonQueryAsync(ct);
+        }
+
+        await transaction.CommitAsync(ct);
+    }
+
     public async Task SaveAsync(CodeGraph graph, CancellationToken ct = default)
     {
         await using var connection = Open();
