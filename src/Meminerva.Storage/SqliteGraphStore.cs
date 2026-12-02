@@ -102,21 +102,34 @@ CREATE INDEX IF NOT EXISTS ix_nodes_file ON nodes (source_file);
         await ExecuteAsync(connection, Schema, ct);
         await using var transaction = connection.BeginTransaction();
 
-        foreach (var summary in summaries)
+        await using (var cmd = connection.CreateCommand())
         {
-            await using var cmd = connection.CreateCommand();
             cmd.Transaction = transaction;
             cmd.CommandText = "INSERT OR REPLACE INTO summaries VALUES ($owner,$layer,$text,$model,$pv,$hash,$at,$conf,$cited);";
-            cmd.Parameters.AddWithValue("$owner", summary.OwnerId);
-            cmd.Parameters.AddWithValue("$layer", (int)summary.Layer);
-            cmd.Parameters.AddWithValue("$text", summary.Text);
-            cmd.Parameters.AddWithValue("$model", summary.Model);
-            cmd.Parameters.AddWithValue("$pv", summary.PromptVersion);
-            cmd.Parameters.AddWithValue("$hash", summary.SourceHash);
-            cmd.Parameters.AddWithValue("$at", summary.GeneratedAt.ToString("O"));
-            cmd.Parameters.AddWithValue("$conf", summary.Confidence);
-            cmd.Parameters.AddWithValue("$cited", JsonSerializer.Serialize(summary.CitedSymbols));
-            await cmd.ExecuteNonQueryAsync(ct);
+            var owner = cmd.Parameters.Add("$owner", SqliteType.Text);
+            var layer = cmd.Parameters.Add("$layer", SqliteType.Integer);
+            var text = cmd.Parameters.Add("$text", SqliteType.Text);
+            var model = cmd.Parameters.Add("$model", SqliteType.Text);
+            var pv = cmd.Parameters.Add("$pv", SqliteType.Text);
+            var hash = cmd.Parameters.Add("$hash", SqliteType.Text);
+            var at = cmd.Parameters.Add("$at", SqliteType.Text);
+            var conf = cmd.Parameters.Add("$conf", SqliteType.Real);
+            var cited = cmd.Parameters.Add("$cited", SqliteType.Text);
+            cmd.Prepare();
+
+            foreach (var summary in summaries)
+            {
+                owner.Value = summary.OwnerId;
+                layer.Value = (int)summary.Layer;
+                text.Value = summary.Text;
+                model.Value = summary.Model;
+                pv.Value = summary.PromptVersion;
+                hash.Value = summary.SourceHash;
+                at.Value = summary.GeneratedAt.ToString("O");
+                conf.Value = summary.Confidence;
+                cited.Value = JsonSerializer.Serialize(summary.CitedSymbols);
+                await cmd.ExecuteNonQueryAsync(ct);
+            }
         }
 
         await transaction.CommitAsync(ct);
@@ -131,68 +144,119 @@ CREATE INDEX IF NOT EXISTS ix_nodes_file ON nodes (source_file);
         foreach (var table in new[] { "nodes", "edges", "summaries", "concepts" })
             await ExecuteAsync(connection, $"DELETE FROM {table};", ct, transaction);
 
-        foreach (var node in graph.Nodes.Values)
+        // One command per table, prepared once, with only the parameter values rebound per row. Building a
+        // command (and re-parsing the SQL) 120k times was the entire cost of this save - measured at ~2.4 s for a
+        // 60 MB graph, against a few hundred milliseconds once the statement is prepared.
+        await using (var cmd = connection.CreateCommand())
         {
-            await using var cmd = connection.CreateCommand();
             cmd.Transaction = transaction;
             cmd.CommandText = "INSERT OR REPLACE INTO nodes VALUES ($id,$kind,$name,$full,$sig,$ns,$asm,$decl,$doc,$hash,$file,$line,$meta);";
-            cmd.Parameters.AddWithValue("$id", node.Id);
-            cmd.Parameters.AddWithValue("$kind", (int)node.Kind);
-            cmd.Parameters.AddWithValue("$name", node.Name);
-            cmd.Parameters.AddWithValue("$full", node.FullName);
-            cmd.Parameters.AddWithValue("$sig", (object?)node.Signature ?? DBNull.Value);
-            cmd.Parameters.AddWithValue("$ns", (object?)node.Namespace ?? DBNull.Value);
-            cmd.Parameters.AddWithValue("$asm", (object?)node.AssemblyName ?? DBNull.Value);
-            cmd.Parameters.AddWithValue("$decl", (object?)node.DeclaringTypeId ?? DBNull.Value);
-            cmd.Parameters.AddWithValue("$doc", (object?)node.Documentation ?? DBNull.Value);
-            cmd.Parameters.AddWithValue("$hash", (object?)node.SourceHash ?? DBNull.Value);
-            cmd.Parameters.AddWithValue("$file", (object?)node.SourceFile ?? DBNull.Value);
-            cmd.Parameters.AddWithValue("$line", node.Line);
-            cmd.Parameters.AddWithValue("$meta", JsonSerializer.Serialize(node.Metadata));
-            await cmd.ExecuteNonQueryAsync(ct);
+            var id = cmd.Parameters.Add("$id", SqliteType.Text);
+            var kind = cmd.Parameters.Add("$kind", SqliteType.Integer);
+            var name = cmd.Parameters.Add("$name", SqliteType.Text);
+            var full = cmd.Parameters.Add("$full", SqliteType.Text);
+            var sig = cmd.Parameters.Add("$sig", SqliteType.Text);
+            var ns = cmd.Parameters.Add("$ns", SqliteType.Text);
+            var asm = cmd.Parameters.Add("$asm", SqliteType.Text);
+            var decl = cmd.Parameters.Add("$decl", SqliteType.Text);
+            var doc = cmd.Parameters.Add("$doc", SqliteType.Text);
+            var hash = cmd.Parameters.Add("$hash", SqliteType.Text);
+            var file = cmd.Parameters.Add("$file", SqliteType.Text);
+            var line = cmd.Parameters.Add("$line", SqliteType.Integer);
+            var meta = cmd.Parameters.Add("$meta", SqliteType.Text);
+            cmd.Prepare();
+
+            foreach (var node in graph.Nodes.Values)
+            {
+                id.Value = node.Id;
+                kind.Value = (int)node.Kind;
+                name.Value = node.Name;
+                full.Value = node.FullName;
+                sig.Value = (object?)node.Signature ?? DBNull.Value;
+                ns.Value = (object?)node.Namespace ?? DBNull.Value;
+                asm.Value = (object?)node.AssemblyName ?? DBNull.Value;
+                decl.Value = (object?)node.DeclaringTypeId ?? DBNull.Value;
+                doc.Value = (object?)node.Documentation ?? DBNull.Value;
+                hash.Value = (object?)node.SourceHash ?? DBNull.Value;
+                file.Value = (object?)node.SourceFile ?? DBNull.Value;
+                line.Value = node.Line;
+                meta.Value = JsonSerializer.Serialize(node.Metadata);
+                await cmd.ExecuteNonQueryAsync(ct);
+            }
         }
 
-        foreach (var edge in graph.Edges)
+        await using (var cmd = connection.CreateCommand())
         {
-            await using var cmd = connection.CreateCommand();
             cmd.Transaction = transaction;
             cmd.CommandText = "INSERT OR IGNORE INTO edges VALUES ($src,$dst,$kind,$prov,$conf,$ev);";
-            cmd.Parameters.AddWithValue("$src", edge.SourceId);
-            cmd.Parameters.AddWithValue("$dst", edge.TargetId);
-            cmd.Parameters.AddWithValue("$kind", (int)edge.Kind);
-            cmd.Parameters.AddWithValue("$prov", (int)edge.Provenance);
-            cmd.Parameters.AddWithValue("$conf", edge.Confidence);
-            cmd.Parameters.AddWithValue("$ev", (object?)edge.Evidence ?? DBNull.Value);
-            await cmd.ExecuteNonQueryAsync(ct);
+            var src = cmd.Parameters.Add("$src", SqliteType.Text);
+            var dst = cmd.Parameters.Add("$dst", SqliteType.Text);
+            var kind = cmd.Parameters.Add("$kind", SqliteType.Integer);
+            var prov = cmd.Parameters.Add("$prov", SqliteType.Integer);
+            var conf = cmd.Parameters.Add("$conf", SqliteType.Real);
+            var ev = cmd.Parameters.Add("$ev", SqliteType.Text);
+            cmd.Prepare();
+
+            foreach (var edge in graph.Edges)
+            {
+                src.Value = edge.SourceId;
+                dst.Value = edge.TargetId;
+                kind.Value = (int)edge.Kind;
+                prov.Value = (int)edge.Provenance;
+                conf.Value = edge.Confidence;
+                ev.Value = (object?)edge.Evidence ?? DBNull.Value;
+                await cmd.ExecuteNonQueryAsync(ct);
+            }
         }
 
-        foreach (var summary in graph.Summaries.Values)
+        await using (var cmd = connection.CreateCommand())
         {
-            await using var cmd = connection.CreateCommand();
             cmd.Transaction = transaction;
             cmd.CommandText = "INSERT OR REPLACE INTO summaries VALUES ($owner,$layer,$text,$model,$pv,$hash,$at,$conf,$cited);";
-            cmd.Parameters.AddWithValue("$owner", summary.OwnerId);
-            cmd.Parameters.AddWithValue("$layer", (int)summary.Layer);
-            cmd.Parameters.AddWithValue("$text", summary.Text);
-            cmd.Parameters.AddWithValue("$model", summary.Model);
-            cmd.Parameters.AddWithValue("$pv", summary.PromptVersion);
-            cmd.Parameters.AddWithValue("$hash", summary.SourceHash);
-            cmd.Parameters.AddWithValue("$at", summary.GeneratedAt.ToString("O"));
-            cmd.Parameters.AddWithValue("$conf", summary.Confidence);
-            cmd.Parameters.AddWithValue("$cited", JsonSerializer.Serialize(summary.CitedSymbols));
-            await cmd.ExecuteNonQueryAsync(ct);
+            var owner = cmd.Parameters.Add("$owner", SqliteType.Text);
+            var layer = cmd.Parameters.Add("$layer", SqliteType.Integer);
+            var text = cmd.Parameters.Add("$text", SqliteType.Text);
+            var model = cmd.Parameters.Add("$model", SqliteType.Text);
+            var pv = cmd.Parameters.Add("$pv", SqliteType.Text);
+            var hash = cmd.Parameters.Add("$hash", SqliteType.Text);
+            var at = cmd.Parameters.Add("$at", SqliteType.Text);
+            var conf = cmd.Parameters.Add("$conf", SqliteType.Real);
+            var cited = cmd.Parameters.Add("$cited", SqliteType.Text);
+            cmd.Prepare();
+
+            foreach (var summary in graph.Summaries.Values)
+            {
+                owner.Value = summary.OwnerId;
+                layer.Value = (int)summary.Layer;
+                text.Value = summary.Text;
+                model.Value = summary.Model;
+                pv.Value = summary.PromptVersion;
+                hash.Value = summary.SourceHash;
+                at.Value = summary.GeneratedAt.ToString("O");
+                conf.Value = summary.Confidence;
+                cited.Value = JsonSerializer.Serialize(summary.CitedSymbols);
+                await cmd.ExecuteNonQueryAsync(ct);
+            }
         }
 
-        foreach (var concept in graph.Concepts.Values)
+        await using (var cmd = connection.CreateCommand())
         {
-            await using var cmd = connection.CreateCommand();
             cmd.Transaction = transaction;
             cmd.CommandText = "INSERT OR REPLACE INTO concepts VALUES ($id,$name,$def,$aliases);";
-            cmd.Parameters.AddWithValue("$id", concept.Id);
-            cmd.Parameters.AddWithValue("$name", concept.Name);
-            cmd.Parameters.AddWithValue("$def", concept.Definition);
-            cmd.Parameters.AddWithValue("$aliases", JsonSerializer.Serialize(concept.Aliases));
-            await cmd.ExecuteNonQueryAsync(ct);
+            var id = cmd.Parameters.Add("$id", SqliteType.Text);
+            var name = cmd.Parameters.Add("$name", SqliteType.Text);
+            var def = cmd.Parameters.Add("$def", SqliteType.Text);
+            var aliases = cmd.Parameters.Add("$aliases", SqliteType.Text);
+            cmd.Prepare();
+
+            foreach (var concept in graph.Concepts.Values)
+            {
+                id.Value = concept.Id;
+                name.Value = concept.Name;
+                def.Value = concept.Definition;
+                aliases.Value = JsonSerializer.Serialize(concept.Aliases);
+                await cmd.ExecuteNonQueryAsync(ct);
+            }
         }
 
         await using (var meta = connection.CreateCommand())

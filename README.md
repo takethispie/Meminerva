@@ -520,11 +520,17 @@ index, with a writer committing checkpoints while a reader kept querying:
 | writer progress in the same window | **17 commits**, 7.1 ms each | 1 commit, 166 ms |
 
 That is the whole point: one process indexing or summarising no longer stalls the agents reading the same file.
-It is also honest about what it does *not* buy — bulk save is ~2.4 s either way (per-row round trips dominate, not
-the journal), and read latency is unchanged (278 ms vs 269 ms for `between`, i.e. noise). `synchronous=NORMAL`
-keeps the database consistent across a process crash, trading durability against a power cut, which is the right
-trade for an artefact that can be rebuilt. Connections are deliberately **not pooled**: a pooled handle keeps the
-file open, so the store could no longer be deleted, replaced or copied by a backup.
+It is also honest about what it does *not* buy — bulk save is the same either way, and read latency is unchanged
+(278 ms vs 269 ms for `between`, i.e. noise). `synchronous=NORMAL` keeps the database consistent across a process
+crash, trading durability against a power cut, which is the right trade for an artefact that can be rebuilt.
+Connections are deliberately **not** pooled: a pooled handle keeps the file open, so the store could no longer be
+deleted, replaced or copied by a backup.
+
+Writing the store prepares one statement per table and rebinds its parameters per row, instead of building a
+command for each of the ~130,000 rows: 1850 ms -> **1424 ms** on the 60 MB graph. That is 23%, not the order of
+magnitude it looks like it should be, and the measurement says why — the floor is the 130,000 round trips
+themselves (~10 us each), not the SQL parsing. Turning the journal's fsync off during a full rebuild changed
+nothing either (1411 ms), because one transaction commits once, so it was reverted.
 
 **The load is the cost of a one-shot query, so an index answers it instead.** On this repo's 60 MB graph a
 `callers` question spends 494 ms of its 517 ms loading and 12 ms traversing. `meminerva sqlite` writes a
