@@ -580,6 +580,31 @@ Tools:
 | `meminerva_list_concepts` | extracted domain concepts |
 | `meminerva_graph_stats` | index statistics |
 
+### One server, many clients
+
+The stdio transport spawns **one server process per client**, so every client carries its own copy of the graph
+— 154 MB each on a 60 MB index, with its own load on start. For a deployment, run one process and let clients
+connect over HTTP:
+
+```bash
+MEMINERVA_INDEX=/srv/meminerva \
+MEMINERVA_MCP_HTTP=http://0.0.0.0:8080 \
+MEMINERVA_MCP_TOKEN=... \
+  dotnet src/Meminerva.Mcp/bin/Debug/net10.0/Meminerva.Mcp.dll
+```
+
+```json
+{ "mcpServers": { "meminerva": { "url": "http://server:8080/", "headers": { "Authorization": "Bearer ..." } } } }
+```
+
+- `MEMINERVA_MCP_HTTP` selects HTTP; leave it unset and the server speaks stdio as before.
+- `MEMINERVA_MCP_TOKEN` is **required** unless the address is loopback. An unauthenticated endpoint hands the
+  whole codebase to anyone who can reach the port, so the server refuses to start rather than warn.
+- **The index is reloaded when it changes on disk** (`graph.json`, `embeddings.json`, `embeddings.meta.json`),
+  so a re-index reaches every connected client without a restart. Verified end to end: with the server running,
+  swapping the index made a symbol that did not exist become findable, and restoring it made it disappear again.
+  The check is a file stat per tool call — microseconds — and an unchanged index is never reloaded.
+
 A missing index is reported as an actionable message from the tool, not a server crash.
 
 > Embedding provenance matters: `summarize` writes `embeddings.meta.json` recording which

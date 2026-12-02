@@ -8,28 +8,67 @@ using Meminerva.Storage;
 namespace Meminerva.Mcp;
 
 /// <summary>
-/// Holds the loaded code graph and query engine for the lifetime of the MCP server.
-/// Loading is lazy so the server starts instantly and reports index problems per call
-/// rather than refusing to boot.
+/// Holds the loaded code graph and query engine for the lifetime of the MCP server, and reloads it when the
+/// index on disk changes.
 /// </summary>
+/// <remarks>
+/// Loading is lazy so the server starts instantly and reports index problems per call rather than refusing to
+/// boot. Reloading matters more than it looks: a server that is long-lived (over HTTP, one process for many
+/// clients) would otherwise answer from the graph it read at startup forever, so after a re-index every client
+/// gets confident answers about code that has moved. Stale-but-plausible is worse than slow.
+/// </remarks>
 public sealed class MeminervaIndex
 {
-    private readonly Lazy<State> _state;
+    private readonly object _gate = new();
+    private State? _state;
+    private string? _stamp;
 
-    public MeminervaIndex(string directory)
-    {
-        Directory = directory;
-        _state = new Lazy<State>(Load, LazyThreadSafetyMode.ExecutionAndPublication);
-    }
+    public MeminervaIndex(string directory) => Directory = directory;
 
     public string Directory { get; }
 
-    public CodeGraph? Graph => _state.Value.Graph;
-    public MemoryQueryEngine? Engine => _state.Value.Engine;
-    public string Status => _state.Value.Status;
-    public bool Ready => _state.Value.Engine is not null;
+    public CodeGraph? Graph => Current().Graph;
+    public MemoryQueryEngine? Engine => Current().Engine;
+    public string Status => Current().Status;
+    public bool Ready => Current().Engine is not null;
 
     private sealed record State(CodeGraph? Graph, MemoryQueryEngine? Engine, string Status);
+
+    /// <summary>
+    /// The current state, reloading if the artefacts on disk have changed since the last read. The stamp is a
+    /// stat, not a hash: it costs microseconds per tool call, and a re-index always moves the size or the write
+    /// time of the files it rewrites.
+    /// </summary>
+    private State Current()
+    {
+        var stamp = Stamp();
+
+        lock (_gate)
+        {
+            if (_state is null || stamp != _stamp)
+            {
+                _state = Load();
+                _stamp = stamp;
+            }
+
+            return _state;
+        }
+    }
+
+    private string Stamp()
+    {
+        static string Describe(string path)
+        {
+            var info = new FileInfo(path);
+            return info.Exists ? $"{info.Length}:{info.LastWriteTimeUtc.Ticks}" : "absent";
+        }
+
+        // The vectors are rewritten by every summarize run, so they are part of the stamp: a corpus that gained
+        // summaries must not keep serving an engine holding the old ones.
+        return $"{Describe(Path.Combine(Directory, "graph.json"))}|" +
+               $"{Describe(Path.Combine(Directory, "embeddings.json"))}|" +
+               $"{Describe(Path.Combine(Directory, "embeddings.meta.json"))}";
+    }
 
     private State Load()
     {
