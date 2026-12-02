@@ -69,6 +69,57 @@ public class RunConfigurationTests
     }
 
     [Fact]
+    public void Provider_settings_can_come_from_the_file_but_keys_cannot()
+    {
+        var path = Write("""
+            {
+              "provider": {
+                "baseUrl": "http://127.0.0.1:1234/v1",
+                "chatModel": "qwen2.5-coder-16b",
+                "embeddingBaseUrl": "http://127.0.0.1:11434/v1",
+                "embeddingModel": "nomic-embed-text",
+                "embeddingDimensions": 768,
+                "allowNoKey": true,
+              }
+            }
+            """);
+        try
+        {
+            var provider = RunConfiguration.Load(path).Provider;
+
+            Assert.NotNull(provider);
+            Assert.Equal("http://127.0.0.1:1234/v1", provider!.BaseUrl);
+            Assert.Equal("qwen2.5-coder-16b", provider.ChatModel);
+            Assert.Equal("http://127.0.0.1:11434/v1", provider.EmbeddingBaseUrl);
+            Assert.Equal("nomic-embed-text", provider.EmbeddingModel);
+            Assert.Equal(768, provider.EmbeddingDimensions);
+            Assert.True(provider.AllowNoKey);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Theory]
+    [InlineData("{ \"provider\": { \"apiKey\": \"sk-oops\" } }", "MEMINERVA_API_KEY")]
+    [InlineData("{ \"provider\": { \"chatmodl\": \"x\" } }", "chatmodl")]   // a typo, not a spelling
+    [InlineData("{ \"provider\": \"http://x\" }", "must be an object")]
+    public void A_bad_provider_section_is_refused_and_says_where_keys_belong(string json, string expected)
+    {
+        var path = Write(json);
+        try
+        {
+            var ex = Assert.Throws<InvalidOperationException>(() => RunConfiguration.Load(path));
+            Assert.Contains(expected, ex.Message);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Fact]
     public void Unstated_settings_stay_null_so_a_flag_can_win()
     {
         var path = Write("{ \"out\": \"build/index\" }");

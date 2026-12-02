@@ -1,4 +1,6 @@
 using Meminerva.Core.Abstractions;
+using Meminerva.Core.Configuration;
+using ProviderConfiguration = Meminerva.Core.Configuration.RunConfiguration.ProviderConfiguration;
 
 namespace Meminerva.Providers;
 
@@ -37,11 +39,17 @@ public static class ProviderFactory
 {
     public const string OpenRouterBaseUrl = "https://openrouter.ai/api/v1";
 
-    public static ProviderSettings? FromEnvironment()
+    /// <summary>
+    /// Resolved settings: the environment first, then <paramref name="file"/> (the config file's provider
+    /// section), then the built-in default. Environment wins on purpose - a committed config file must not be
+    /// able to redirect traffic away from the endpoint the machine's operator configured.
+    /// </summary>
+    public static ProviderSettings? FromEnvironment(ProviderConfiguration? file = null)
     {
         var apiKey = Environment.GetEnvironmentVariable("MEMINERVA_API_KEY");
-        var baseUrl = Environment.GetEnvironmentVariable("MEMINERVA_BASE_URL");
-        var allowNoKey = string.Equals(Environment.GetEnvironmentVariable("MEMINERVA_ALLOW_NO_KEY"), "1", StringComparison.Ordinal);
+        var baseUrl = Environment.GetEnvironmentVariable("MEMINERVA_BASE_URL") ?? file?.BaseUrl;
+        var allowNoKey = string.Equals(Environment.GetEnvironmentVariable("MEMINERVA_ALLOW_NO_KEY"), "1", StringComparison.Ordinal)
+                         || file?.AllowNoKey == true;
 
         // Local runtimes (Ollama/LM Studio) need no key; cloud endpoints do.
         if (string.IsNullOrWhiteSpace(apiKey) && !allowNoKey) return null;
@@ -53,9 +61,11 @@ public static class ProviderFactory
         var defaultChat = isOpenRouter ? "openai/gpt-4o-mini" : "gpt-4o-mini";
         var defaultEmbed = isOpenRouter ? "openai/text-embedding-3-small" : "text-embedding-3-small";
 
-        var chatModel = Environment.GetEnvironmentVariable("MEMINERVA_CHAT_MODEL") ?? defaultChat;
-        var embedModel = Environment.GetEnvironmentVariable("MEMINERVA_EMBED_MODEL") ?? defaultEmbed;
-        var dims = int.TryParse(Environment.GetEnvironmentVariable("MEMINERVA_EMBED_DIMS"), out var d) ? d : 1536;
+        var chatModel = Environment.GetEnvironmentVariable("MEMINERVA_CHAT_MODEL") ?? file?.ChatModel ?? defaultChat;
+        var embedModel = Environment.GetEnvironmentVariable("MEMINERVA_EMBED_MODEL") ?? file?.EmbeddingModel ?? defaultEmbed;
+        var dims = int.TryParse(Environment.GetEnvironmentVariable("MEMINERVA_EMBED_DIMS"), out var d)
+            ? d
+            : file?.EmbeddingDimensions ?? 1536;
 
         return new ProviderSettings(
             baseUrl!,
@@ -63,9 +73,9 @@ public static class ProviderFactory
             chatModel,
             embedModel,
             dims,
-            Environment.GetEnvironmentVariable("MEMINERVA_HTTP_REFERER"),
-            Environment.GetEnvironmentVariable("MEMINERVA_APP_TITLE"),
-            Environment.GetEnvironmentVariable("MEMINERVA_EMBED_BASE_URL"),
+            Environment.GetEnvironmentVariable("MEMINERVA_HTTP_REFERER") ?? file?.HttpReferer,
+            Environment.GetEnvironmentVariable("MEMINERVA_APP_TITLE") ?? file?.AppTitle,
+            Environment.GetEnvironmentVariable("MEMINERVA_EMBED_BASE_URL") ?? file?.EmbeddingBaseUrl,
             Environment.GetEnvironmentVariable("MEMINERVA_EMBED_API_KEY"));
     }
 
@@ -92,9 +102,11 @@ public static class ProviderFactory
             settings.HttpReferer,
             settings.AppTitle);
 
-    public static bool TryFromEnvironment(out OpenAiCompatibleChatClient? chatClient, out IEmbeddingProvider? embeddings)
+    public static bool TryFromEnvironment(
+        out OpenAiCompatibleChatClient? chatClient, out IEmbeddingProvider? embeddings,
+        ProviderConfiguration? file = null)
     {
-        var settings = FromEnvironment();
+        var settings = FromEnvironment(file);
         if (settings is null)
         {
             chatClient = null;

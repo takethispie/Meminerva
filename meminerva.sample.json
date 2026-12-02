@@ -12,5 +12,13 @@
   "inputPrice": 0.0507,
   "outputPrice": 0.2028,
   "embeddingPrice": 0.0,
-  "outputTokensPerCall": 340
+  "outputTokensPerCall": 340,
+  "provider": {
+    "baseUrl": "http://127.0.0.1:1234/v1",
+    "chatModel": "qwen2.5-coder-16b",
+    "embeddingBaseUrl": "http://127.0.0.1:11434/v1",
+    "embeddingModel": "nomic-embed-text",
+    "embeddingDimensions": 768,
+    "allowNoKey": true
+  }
 }

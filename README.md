@@ -226,10 +226,31 @@ dotnet run --project src/Meminerva.Cli -- summarize      # no flags at all
 dotnet run --project src/Meminerva.Cli -- --print-config # what this run will actually use
 ```
 
+Provider settings live here too, so a local model run needs no environment at all:
+
+```json
+{
+  "provider": {
+    "baseUrl": "http://127.0.0.1:1234/v1",
+    "chatModel": "qwen2.5-coder-16b",
+    "embeddingBaseUrl": "http://127.0.0.1:11434/v1",
+    "embeddingModel": "nomic-embed-text",
+    "embeddingDimensions": 768,
+    "allowNoKey": true
+  }
+}
+```
+
 Three rules make it safe to rely on: **explicit flags win over the file** (a flag list replaces the file's
 list rather than extending it); **unknown or misspelt settings are an error naming the key**, because a typo
 that is silently ignored runs with a setting nobody chose; and **secrets are not read from this file** — the
-API key stays in `MEMINERVA_API_KEY`. A full example lives in `meminerva.sample.json`.
+API key stays in `MEMINERVA_API_KEY`, and a `provider.apiKey` entry is rejected with that reminder.
+
+For provider settings the order is **environment, then file, then default** — the opposite of the other
+settings, on purpose: a committed config file must not be able to redirect traffic away from the endpoint the
+machine's operator configured. Resolution is per setting, so env can pin the endpoint while the file supplies
+the model names. `--print-config` shows each one with where it came from (`[env]`, `[file]`, `[default]`).
+A full example lives in `meminerva.sample.json`.
 
 ### Commands
 

@@ -52,6 +52,44 @@ public sealed class RunConfiguration
     public double? EmbeddingPrice { get; set; }
     public int? OutputTokensPerCall { get; set; }
 
+    /// <summary>
+    /// Provider settings that are safe in a file: endpoints and model names. Keys are deliberately absent - they
+    /// belong in <c>MEMINERVA_API_KEY</c>, because this file is the one that gets committed.
+    /// </summary>
+    public ProviderConfiguration? Provider { get; set; }
+
+    /// <summary>What a run talks to, and with which models.</summary>
+    public sealed class ProviderConfiguration
+    {
+        /// <summary>Chat endpoint (<c>MEMINERVA_BASE_URL</c>).</summary>
+        public string? BaseUrl { get; set; }
+
+        /// <summary>Chat model id (<c>MEMINERVA_CHAT_MODEL</c>).</summary>
+        public string? ChatModel { get; set; }
+
+        /// <summary>Embedding endpoint, when it differs from the chat one (<c>MEMINERVA_EMBED_BASE_URL</c>).</summary>
+        public string? EmbeddingBaseUrl { get; set; }
+
+        /// <summary>Embedding model id (<c>MEMINERVA_EMBED_MODEL</c>).</summary>
+        public string? EmbeddingModel { get; set; }
+
+        /// <summary>Embedding width (<c>MEMINERVA_EMBED_DIMS</c>).</summary>
+        public int? EmbeddingDimensions { get; set; }
+
+        /// <summary>OpenRouter app attribution (<c>MEMINERVA_HTTP_REFERER</c> / <c>MEMINERVA_APP_TITLE</c>).</summary>
+        public string? HttpReferer { get; set; }
+        public string? AppTitle { get; set; }
+
+        /// <summary>Permit a keyless endpoint, e.g. Ollama or LM Studio (<c>MEMINERVA_ALLOW_NO_KEY=1</c>).</summary>
+        public bool? AllowNoKey { get; set; }
+
+        internal static readonly string[] KnownKeys =
+        {
+            "baseUrl", "chatModel", "embeddingBaseUrl", "embeddingModel", "embeddingDimensions",
+            "httpReferer", "appTitle", "allowNoKey",
+        };
+    }
+
     /// <summary>Where this came from, for the effective-settings listing.</summary>
     public string? LoadedFrom { get; set; }
 
@@ -59,6 +97,7 @@ public sealed class RunConfiguration
     {
         "out", "only", "shard", "incremental", "force", "llm", "sqlite", "limit", "concurrency", "maxHops",
         "edges", "promptVersion", "inputPrice", "outputPrice", "embeddingPrice", "outputTokensPerCall",
+        "provider",
     };
 
     /// <summary>
@@ -136,6 +175,7 @@ public sealed class RunConfiguration
                     case "inputprice": config.InputPrice = Number(path, name, value); break;
                     case "outputprice": config.OutputPrice = Number(path, name, value); break;
                     case "embeddingprice": config.EmbeddingPrice = Number(path, name, value); break;
+                    case "provider": config.Provider = ReadProvider(path, value); break;
                     case "edges":
                         if (value.ValueKind != JsonValueKind.Array)
                             throw new InvalidOperationException($"{path}: 'edges' must be an array of edge kinds, e.g. [\"calls\"].");
@@ -146,6 +186,40 @@ public sealed class RunConfiguration
 
             return config;
         }
+    }
+
+    private static ProviderConfiguration ReadProvider(string path, JsonElement value)
+    {
+        if (value.ValueKind != JsonValueKind.Object)
+            throw new InvalidOperationException($"{path}: 'provider' must be an object, e.g. {{ \"baseUrl\": \"http://127.0.0.1:1234/v1\" }}.");
+
+        var unknown = value.EnumerateObject().Select(p => p.Name)
+            .Where(n => !ProviderConfiguration.KnownKeys.Contains(n, StringComparer.OrdinalIgnoreCase)).ToList();
+        if (unknown.Count > 0)
+        {
+            throw new InvalidOperationException(
+                $"{path}: unknown provider setting{(unknown.Count == 1 ? "" : "s")} {string.Join(", ", unknown.Select(u => $"'{u}'"))}. " +
+                $"Accepted: {string.Join(", ", ProviderConfiguration.KnownKeys)}. " +
+                "API keys are not read from this file - use MEMINERVA_API_KEY.");
+        }
+
+        var provider = new ProviderConfiguration();
+        foreach (var property in value.EnumerateObject())
+        {
+            switch (property.Name.ToLowerInvariant())
+            {
+                case "baseurl": provider.BaseUrl = Str(path, "provider.baseUrl", property.Value); break;
+                case "chatmodel": provider.ChatModel = Str(path, "provider.chatModel", property.Value); break;
+                case "embeddingbaseurl": provider.EmbeddingBaseUrl = Str(path, "provider.embeddingBaseUrl", property.Value); break;
+                case "embeddingmodel": provider.EmbeddingModel = Str(path, "provider.embeddingModel", property.Value); break;
+                case "embeddingdimensions": provider.EmbeddingDimensions = Int(path, "provider.embeddingDimensions", property.Value); break;
+                case "httpreferer": provider.HttpReferer = Str(path, "provider.httpReferer", property.Value); break;
+                case "apptitle": provider.AppTitle = Str(path, "provider.appTitle", property.Value); break;
+                case "allownokey": provider.AllowNoKey = Bool(path, "provider.allowNoKey", property.Value); break;
+            }
+        }
+
+        return provider;
     }
 
     private static string Str(string path, string key, JsonElement value) =>

@@ -173,6 +173,28 @@ if (printConfig)
     Console.WriteLine($"  promptVersion    = {(promptVersionFilter.Length == 0 ? "(any)" : promptVersionFilter)}");
     Console.WriteLine($"  prices           = in {inputPrice}/M, out {outputPrice}/M, embed {embeddingPrice}/M");
     Console.WriteLine($"  outputTokensCall = {outputTokensPerCall}");
+
+    // Provider settings come from the environment first, then the file - shown with where each one came from,
+    // because "I put it in the file and nothing changed" is the failure this line exists to answer.
+    static string Origin(string envName, string? fileValue) =>
+        Environment.GetEnvironmentVariable(envName) is not null ? "env"
+        : fileValue is not null ? "file"
+        : "default";
+
+    var resolvedProvider = ProviderFactory.FromEnvironment(config.Provider);
+    if (resolvedProvider is null)
+    {
+        Console.WriteLine("  provider         = (offline: no MEMINERVA_API_KEY and allowNoKey not set)");
+    }
+    else
+    {
+        Console.WriteLine($"  provider.baseUrl = {resolvedProvider.BaseUrl}  [{Origin("MEMINERVA_BASE_URL", config.Provider?.BaseUrl)}]");
+        Console.WriteLine($"  provider.chat    = {resolvedProvider.ChatModel}  [{Origin("MEMINERVA_CHAT_MODEL", config.Provider?.ChatModel)}]");
+        Console.WriteLine($"  provider.embed   = {resolvedProvider.EmbeddingModel} ({resolvedProvider.EmbeddingDimensions})  [{Origin("MEMINERVA_EMBED_MODEL", config.Provider?.EmbeddingModel)}]");
+        Console.WriteLine($"  provider.embedUrl= {resolvedProvider.EmbeddingBaseUrl ?? resolvedProvider.BaseUrl}  [{Origin("MEMINERVA_EMBED_BASE_URL", config.Provider?.EmbeddingBaseUrl)}]");
+        Console.WriteLine($"  provider.apiKey  = {(string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("MEMINERVA_API_KEY")) ? "absent" : "set (never printed)")}");
+    }
+
     return 0;
 }
 
@@ -239,14 +261,14 @@ try
 
             if (useLlm)
             {
-                if (ProviderFactory.TryFromEnvironment(out var chatClient, out var remoteEmbeddings) && chatClient is not null)
+                if (ProviderFactory.TryFromEnvironment(out var chatClient, out var remoteEmbeddings, config.Provider) && chatClient is not null)
                 {
                     // Record the model that actually wrote the text, not the literal "remote". Two
                     // consequences: the artifact says which model produced it (otherwise a corpus
                     // built with a local model is indistinguishable from one built with a paid API),
                     // and switching models counts as switching producer, so the summaries are
                     // regenerated instead of silently reused.
-                    var chatModel = ProviderFactory.FromEnvironment()?.ChatModel ?? "remote";
+                    var chatModel = ProviderFactory.FromEnvironment(config.Provider)?.ChatModel ?? "remote";
                     summarizer = new LlmSummarizer(chatClient, chatModel);
                     if (remoteEmbeddings is not null) embedder = remoteEmbeddings;
                     Console.WriteLine("Using LLM summarizer (OpenAI-compatible endpoint).");
@@ -652,7 +674,7 @@ try
 
         case "provider":
         {
-            var settings = ProviderFactory.FromEnvironment();
+            var settings = ProviderFactory.FromEnvironment(config.Provider);
             if (settings is null)
             {
                 Console.WriteLine("No credentials found, so --llm would silently fall back to deterministic summaries.");
@@ -865,8 +887,13 @@ meminerva - a code knowledge-graph memory layer for C#
       meminerva.json is read from the artifact directory, then the working directory
       --config <path>      use that file instead
       --print-config       print the settings this run will use, then exit
+  A "provider" block carries baseUrl, chatModel, embeddingBaseUrl, embeddingModel,
+  embeddingDimensions, httpReferer, appTitle and allowNoKey.
   Explicit flags win over the file. An unknown or misspelt setting is an error, not a
-  silent default. Secrets stay in the environment (MEMINERVA_API_KEY), never in the file.
+  silent default. For provider settings the environment wins over the file, so a
+  committed config cannot redirect traffic away from the configured endpoint.
+  Secrets stay in the environment (MEMINERVA_API_KEY), never in the file - a
+  provider.apiKey entry is rejected.
   --llm         Use the OpenAI-compatible endpoint from the environment
                 (MEMINERVA_API_KEY / MEMINERVA_BASE_URL / MEMINERVA_CHAT_MODEL).
 """);
