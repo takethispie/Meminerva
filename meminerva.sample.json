@@ -1,0 +1,16 @@
+{
+  "out": "G:/dev/meminerva-genelife",
+  "only": "Genelife.Api.*",
+  "shard": "1/4",
+  "concurrency": 8,
+  "llm": true,
+  "sqlite": true,
+  "limit": 0,
+  "maxHops": 4,
+  "edges": ["calls"],
+  "promptVersion": "v4",
+  "inputPrice": 0.0507,
+  "outputPrice": 0.2028,
+  "embeddingPrice": 0.0,
+  "outputTokensPerCall": 340
+}

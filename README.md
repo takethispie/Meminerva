@@ -203,6 +203,34 @@ Artifacts land in `.meminerva/` (`graph.json`, `embeddings.json`, `embeddings.me
 `files.json`). Use
 `--out <dir>` to change that. `summarize --force` regenerates everything ignoring hashes.
 
+### Configuration file
+
+Every flag can live in `meminerva.json` instead of on the command line. It is read from the artifact directory
+(`<out>/meminerva.json`), then from the working directory; `--config <path>` names one explicitly.
+
+```json
+{
+  "out": "G:/dev/meminerva-genelife",
+  "only": "Genelife.Api.*",
+  "shard": "1/4",
+  "concurrency": 8,
+  "llm": true,
+  "sqlite": true,
+  "maxHops": 4,
+  "edges": ["calls"]
+}
+```
+
+```bash
+dotnet run --project src/Meminerva.Cli -- summarize      # no flags at all
+dotnet run --project src/Meminerva.Cli -- --print-config # what this run will actually use
+```
+
+Three rules make it safe to rely on: **explicit flags win over the file** (a flag list replaces the file's
+list rather than extending it); **unknown or misspelt settings are an error naming the key**, because a typo
+that is silently ignored runs with a setting nobody chose; and **secrets are not read from this file** — the
+API key stays in `MEMINERVA_API_KEY`. A full example lives in `meminerva.sample.json`.
+
 ### Commands
 
 ```

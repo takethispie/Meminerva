@@ -1,4 +1,5 @@
 ﻿using Meminerva.Core.Abstractions;
+using Meminerva.Core.Configuration;
 using Meminerva.Core.Model;
 using Meminerva.Core.Utilities;
 using Meminerva.Indexing;
@@ -15,29 +16,85 @@ if (args.Length == 0 || args[0] is "help" or "-h" or "--help")
 }
 
 var command = args[0];
-var artifactDir = ".meminerva";
-var force = false;
-string? only = null;
+// --print-config is the one flag that stands alone: every other flag needs a verb to act on.
+var printConfigFirst = command == "--print-config";
+if (printConfigFirst) command = string.Empty;
+
+// ---- configuration -----------------------------------------------------------
+// A config file exists so a run need not be spelled out on the command line every time. Precedence is explicit
+// flag > config file > built-in default, which is why the file is read *before* the argument loop: the loop then
+// simply overwrites whatever it is given, and no flag needs to know whether it was set.
+string? configPath = null;
+string? outFromArgs = null;
+for (var i = 1; i < args.Length - 1; i++)
+{
+    if (args[i] == "--config") configPath = args[i + 1];
+    else if (args[i] == "--out") outFromArgs = args[i + 1];
+}
+
+RunConfiguration config;
+try
+{
+    var located = RunConfiguration.Locate(configPath, outFromArgs ?? ".meminerva");
+    config = located is null ? new RunConfiguration() : RunConfiguration.Load(located);
+}
+catch (InvalidOperationException ex)
+{
+    Console.Error.WriteLine(ex.Message);
+    return 1;
+}
+
+var artifactDir = config.Out ?? outFromArgs ?? ".meminerva";
+var force = config.Force ?? false;
+string? only = config.Only;
 int shardIndex = 0, shardCount = 1;
-var writeSqlite = false;
-var incremental = false;
-var useLlm = false;
-var symbolLimit = 0;
-var concurrency = 0;
-var promptVersionFilter = "";
-var inputPrice = 0.15;
-var outputPrice = 0.60;
-var embeddingPrice = 0.02;
-var outputTokensPerCall = 340;
+var writeSqlite = config.Sqlite ?? false;
+var incremental = config.Incremental ?? false;
+var useLlm = config.Llm ?? false;
+var symbolLimit = config.Limit ?? 0;
+var concurrency = config.Concurrency ?? 0;
+var promptVersionFilter = config.PromptVersion ?? "";
+var inputPrice = config.InputPrice ?? 0.15;
+var outputPrice = config.OutputPrice ?? 0.60;
+var embeddingPrice = config.EmbeddingPrice ?? 0.02;
+var outputTokensPerCall = config.OutputTokensPerCall ?? 340;
 var positionals = new List<string>();
 var edgeFilter = new List<EdgeKind>();
-var maxHops = 0;
+var maxHops = config.MaxHops ?? 0;
+var printConfig = printConfigFirst;
+// The command line replaces a config file's list rather than extending it: `--edge calls` on a file that says
+// ["references"] must mean calls, not both.
+var edgeFilterFromArgs = false;
+
+if (!string.IsNullOrWhiteSpace(config.Shard))
+{
+    try
+    {
+        (shardIndex, shardCount) = RunConfiguration.ParseShard(config.Shard);
+    }
+    catch (InvalidOperationException ex)
+    {
+        Console.Error.WriteLine($"{config.LoadedFrom}: {ex.Message}");
+        return 1;
+    }
+}
+
+foreach (var kind in config.Edges ?? new List<string>())
+{
+    if (!TryParseEdge(kind, edgeFilter, out var edgeError))
+    {
+        Console.Error.WriteLine($"{config.LoadedFrom}: {edgeError}");
+        return 1;
+    }
+}
 
 for (int i = 1; i < args.Length; i++)
 {
     switch (args[i])
     {
         case "--out": artifactDir = args[++i]; break;
+        case "--config": ++i; break;                 // already read, before the loop
+        case "--print-config": printConfig = true; break;
         case "--force": force = true; break;
         case "--only": only = args[++i]; break;
         case "--sqlite": writeSqlite = true; break;
@@ -67,16 +124,18 @@ for (int i = 1; i < args.Length; i++)
         case "--max-hops": maxHops = int.Parse(args[++i]); break;
         case "--edge":
         {
-            var kind = args[++i];
-            if (kind.Equals("all", StringComparison.OrdinalIgnoreCase))
-                edgeFilter.AddRange(Enum.GetValues<EdgeKind>());
-            else if (Enum.TryParse<EdgeKind>(kind, ignoreCase: true, out var parsed))
-                edgeFilter.Add(parsed);
-            else
+            // Fail loudly: a typo'd edge kind that silently fell back to the default would answer a
+            // different question than the one asked, and the answer would look perfectly reasonable.
+            var kindArgument = args[++i];
+            if (!edgeFilterFromArgs)
             {
-                // Fail loudly: a typo'd edge kind that silently fell back to the default would answer a
-                // different question than the one asked, and the answer would look perfectly reasonable.
-                Console.Error.WriteLine($"Unknown edge kind '{kind}'. Known kinds: {string.Join(", ", Enum.GetNames<EdgeKind>())}, or 'all'.");
+                edgeFilter.Clear();
+                edgeFilterFromArgs = true;
+            }
+
+            if (!TryParseEdge(kindArgument, edgeFilter, out var edgeError))
+            {
+                Console.Error.WriteLine(edgeError);
                 return 1;
             }
             break;
@@ -91,6 +150,31 @@ var graphPath = Path.Combine(artifactDir, "graph.json");
 var vectorPath = Path.Combine(artifactDir, "embeddings.json");
 var store = new JsonGraphStore(graphPath);
 var embeddingProvider = new HashingEmbeddingProvider();
+
+if (printConfig)
+{
+    // Print what the run will actually use, not what the file said: the point of this is to catch the case where
+    // a setting did not take effect, which is invisible in a file that merely looks right.
+    Console.WriteLine($"config: {config.LoadedFrom ?? "(none; defaults and flags only)"}");
+    Console.WriteLine($"  out              = {artifactDir}");
+    var onlyLabel = string.IsNullOrWhiteSpace(only) ? "(all)" : only;
+    var shardLabel = shardCount <= 1 ? "(none)" : $"{shardIndex + 1}/{shardCount}";
+    var edgesLabel = edgeFilter.Count == 0 ? "(default: calls)" : string.Join(", ", edgeFilter);
+    Console.WriteLine($"  only             = {onlyLabel}");
+    Console.WriteLine($"  shard            = {shardLabel}");
+    Console.WriteLine($"  incremental      = {incremental}");
+    Console.WriteLine($"  force            = {force}");
+    Console.WriteLine($"  llm              = {useLlm}");
+    Console.WriteLine($"  sqlite           = {writeSqlite}");
+    Console.WriteLine($"  limit            = {symbolLimit}");
+    Console.WriteLine($"  concurrency      = {concurrency}");
+    Console.WriteLine($"  maxHops          = {maxHops}");
+    Console.WriteLine($"  edges            = {edgesLabel}");
+    Console.WriteLine($"  promptVersion    = {(promptVersionFilter.Length == 0 ? "(any)" : promptVersionFilter)}");
+    Console.WriteLine($"  prices           = in {inputPrice}/M, out {outputPrice}/M, embed {embeddingPrice}/M");
+    Console.WriteLine($"  outputTokensCall = {outputTokensPerCall}");
+    return 0;
+}
 
 try
 {
@@ -672,6 +756,27 @@ static void PrintSubgraph(PathSubgraph subgraph, string from, string to)
                           $"{(names.TryGetValue(edge.TargetId, out var t) ? t : edge.TargetId)}  ({edge.Kind.ToString().ToLowerInvariant()})");
 }
 
+/// <summary>One edge-kind parser for the flag and the config file, so the accepted spellings cannot differ.</summary>
+static bool TryParseEdge(string kind, List<EdgeKind> into, out string error)
+{
+    if (kind.Equals("all", StringComparison.OrdinalIgnoreCase))
+    {
+        into.AddRange(Enum.GetValues<EdgeKind>());
+        error = "";
+        return true;
+    }
+
+    if (Enum.TryParse<EdgeKind>(kind, ignoreCase: true, out var parsed))
+    {
+        into.Add(parsed);
+        error = "";
+        return true;
+    }
+
+    error = $"Unknown edge kind '{kind}'. Known kinds: {string.Join(", ", Enum.GetNames<EdgeKind>())}, or 'all'.";
+    return false;
+}
+
 static string Duration(TimeSpan value) =>
     value.TotalHours >= 1 ? value.ToString(@"h\:mm\:ss") : value.ToString(@"m\:ss");
 
@@ -754,6 +859,14 @@ meminerva - a code knowledge-graph memory layer for C#
   meminerva provider                  Show the resolved --llm provider config (no secrets)
 
   --out <dir>   Artifact directory (default: .meminerva)
+
+  Configuration file - every flag above except --edge can live in meminerva.json,
+  so a run needs no long command line:
+      meminerva.json is read from the artifact directory, then the working directory
+      --config <path>      use that file instead
+      --print-config       print the settings this run will use, then exit
+  Explicit flags win over the file. An unknown or misspelt setting is an error, not a
+  silent default. Secrets stay in the environment (MEMINERVA_API_KEY), never in the file.
   --llm         Use the OpenAI-compatible endpoint from the environment
                 (MEMINERVA_API_KEY / MEMINERVA_BASE_URL / MEMINERVA_CHAT_MODEL).
 """);
