@@ -461,6 +461,24 @@ for, and a torn final line is dropped and reported rather than silently accepted
 compacts the journal away. `SqliteGraphStore` does the same job as one upsert per summary in a transaction.
 At 1M LoC this is the difference between ~26 hours of checkpoint I/O and about half a minute.
 
+**The load is the cost of a one-shot query, so an index answers it instead.** On this repo's 60 MB graph a
+`callers` question spends 494 ms of its 517 ms loading and 12 ms traversing. `meminerva sqlite` writes a
+queryable `graph.sqlite` beside the JSON (95 MB, 6 s, `--sqlite` on `index` does it in the same pass), and
+`callers`/`callees` then answer from indexed SQL with a recursive CTE instead of materialising the corpus:
+
+| on the GeneLife index (49 MB, 99,334 edges) | |
+|---|---|
+| `callers GetPlayerId` loading `graph.json` | 574 ms |
+| the same, answered from `graph.sqlite` | **111 ms** |
+| identical answer | yes (37 callers, same list) |
+
+`graph.json` stays the artifact of record — diffable, greppable, what the merge tooling reads — and the
+side-car is disposable: delete it and the CLI falls back to loading. Exact ids and exact names resolve
+through the index; anything fuzzy, or a name that needs ranking, deliberately falls back to the in-memory
+resolver, and an ambiguous name is still refused with candidates rather than guessed at. A parity test
+asserts the SQL walk and the in-memory walk return the same nodes at depths 1–3 for *every* member in the
+fixture, because a faster wrong answer is worse than the slow right one.
+
 ---
 
 ## Using it from a coding agent (MCP)

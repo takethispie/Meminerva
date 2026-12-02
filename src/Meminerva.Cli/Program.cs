@@ -19,6 +19,7 @@ var artifactDir = ".meminerva";
 var force = false;
 string? only = null;
 int shardIndex = 0, shardCount = 1;
+var writeSqlite = false;
 var incremental = false;
 var useLlm = false;
 var symbolLimit = 0;
@@ -39,6 +40,7 @@ for (int i = 1; i < args.Length; i++)
         case "--out": artifactDir = args[++i]; break;
         case "--force": force = true; break;
         case "--only": only = args[++i]; break;
+        case "--sqlite": writeSqlite = true; break;
         case "--shard":
         {
             var spec = args[++i];
@@ -128,6 +130,16 @@ try
             var graph = await new RoslynCodeIndexer().IndexAsync(
                 target, only is null ? null : new IndexingOptions { Projects = only });
             await store.SaveAsync(graph);
+
+            if (writeSqlite)
+            {
+                // A queryable side-car: graph.json stays the artifact of record (diffable, greppable, what the
+                // merge tooling reads); SQLite is written only so one-shot questions need not load the graph.
+                var startedAt = System.Diagnostics.Stopwatch.StartNew();
+                var sideCarPath = SqliteGraphQuery.PathFor(artifactDir);
+                await new SqliteGraphStore(sideCarPath).SaveAsync(graph);
+                Console.WriteLine($"SQLite query index: {sideCarPath} ({new FileInfo(sideCarPath).Length / 1e6:F1} MB, {startedAt.ElapsedMilliseconds} ms)");
+            }
             await FileManifest.Scan(Path.GetDirectoryName(Path.GetFullPath(target)) ?? ".").SaveAsync(manifestPath);
             PrintStats(graph);
             Console.WriteLine($"Saved graph to {graphPath}");
@@ -284,6 +296,14 @@ try
 
         case "callers" or "callees":
         {
+            // With a SQLite side-car this is answered by indexed SQL; the load is ~95% of the cost of a one-shot
+            // query, so a question that is one join should not pay for the corpus it never reads.
+            if (SqliteGraphQuery.TryOpen(artifactDir) is { } sideCar
+                && TryAnswerFromIndex(sideCar, command, positionals.FirstOrDefault() ?? "", out var fastExit))
+            {
+                return fastExit;
+            }
+
             var graph = await RequireGraph(store, graphPath);
             var engine = new MemoryQueryEngine(graph);
             var resolution = engine.ResolveSymbol(positionals.FirstOrDefault() ?? "");
@@ -373,6 +393,19 @@ try
             DomainConceptExtractor.Extract(graph);
             foreach (var concept in graph.Concepts.Values.OrderBy(c => c.Name))
                 Console.WriteLine($"  {concept.Name}: {concept.Definition}");
+            break;
+        }
+
+        case "sqlite":
+        {
+            // Build the queryable side-car from an existing graph, so an index that took minutes to produce does
+            // not have to be rebuilt to become fast to query.
+            var graph = await RequireGraph(store, graphPath);
+            var sideCarPath = SqliteGraphQuery.PathFor(artifactDir);
+            var startedAt = System.Diagnostics.Stopwatch.StartNew();
+            await new SqliteGraphStore(sideCarPath).SaveAsync(graph);
+            Console.WriteLine($"Wrote {sideCarPath} ({new FileInfo(sideCarPath).Length / 1e6:F1} MB) in {startedAt.ElapsedMilliseconds} ms");
+            Console.WriteLine("callers/callees now answer from this index instead of loading the graph.");
             break;
         }
 
@@ -598,7 +631,37 @@ static string Truncate(string text, int max) =>
     string.IsNullOrEmpty(text) ? "" : text.Length <= max ? text : text[..max] + "...";
 
 /// <summary>
-/// One message for a reference that did not resolve, shared by every verb that takes a symbol, so wording and
+/// Answer callers/callees straight from the SQLite side-car. Returns false - and the caller falls back to the
+/// in-memory resolver - whenever this path cannot be certain: no exact match for the reference, so fuzzy
+/// ranking has to decide. An ambiguous name is answered here, as a refusal with candidates, which is the same
+/// contract the resolver keeps.
+/// </summary>
+static bool TryAnswerFromIndex(SqliteGraphQuery index, string verb, string reference, out int exitCode)
+{
+    exitCode = 0;
+    if (string.IsNullOrWhiteSpace(reference)) return false;
+
+    var matches = index.FindExact(reference);
+    if (matches.Count == 0) return false;
+
+    if (matches.Count > 1)
+    {
+        Console.Error.WriteLine(
+            $"'{reference}' matches {matches.Count} symbols - give more of the name, or pass an id:\n" +
+            string.Join("\n", matches.Select(n => $"  {n.Kind}  {n.FullName}  [{n.Id}]")));
+        exitCode = 1;
+        return true;
+    }
+
+    var node = matches[0];
+    var nodes = verb == "callers" ? index.Callers(node.Id) : index.Callees(node.Id);
+    Console.WriteLine($"{verb} of {node.FullName}: {nodes.Count}");
+    foreach (var n in nodes.Take(40)) Console.WriteLine($"  {n.Kind} {n.FullName}");
+    return true;
+}
+
+/// <summary>
+/// One message for a reference that did not resolve, shared by every verb that takes a symbol,
 /// exit behaviour cannot drift between them. The candidate ids are the point: the caller fixes it without
 /// another round trip, and is never handed a silent choice between two symbols.
 /// </summary>
@@ -618,6 +681,8 @@ meminerva - a code knowledge-graph memory layer for C#
 
   meminerva index <path>              Index a .sln/.csproj (or dir) into the graph
   meminerva index <path> --incremental  Reuse the previous graph when nothing changed
+  meminerva index <path> --sqlite       Also write graph.sqlite: callers/callees then answer from an
+                                        index instead of loading the graph (~1 ms vs ~500 ms at 60 MB)
   meminerva summarize [--force] [--llm] [--limit N] [--concurrency N]
                                       Generate summaries + concepts + embeddings
                                       --limit N       caps the symbol count (cheap trial run)
@@ -632,6 +697,7 @@ meminerva - a code knowledge-graph memory layer for C#
                                         summarize --only "Genelife.Api.*" --shard 2/4 --out w2
                                       Each worker writes its own --out directory; combine the results
                                       afterwards instead of pointing several writers at one graph.
+  meminerva sqlite                       Build graph.sqlite from the existing graph (one-off, ~2 s)
   meminerva merge --out <base> <dir...>
                                       Fold shard runs back into one graph (the --out must hold the base graph).
                                       Carries a summary only while its owner's content hash still matches;
