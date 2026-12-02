@@ -864,9 +864,13 @@ meminerva - a code knowledge-graph memory layer for C#
                                       rebuilds nothing, so run `summarize` once afterwards for the rollups.
   meminerva query "<question>"        Semantic + graph retrieval
   meminerva find <name>               Fuzzy symbol lookup
-  meminerva callers <symbolId>        Who calls this
-  meminerva callees <symbolId>        What this calls
-  meminerva neighborhood <symbolId>   Structural context of a symbol
+
+  A <symbol> is a bare name (GetPlayerId), a name qualified by its declaring type
+  (AppearanceEndpoints.Me), or an exact documentation id. A name several symbols
+  answer to is refused with the candidates rather than guessed at.
+  meminerva callers <symbol>          Who calls this
+  meminerva callees <symbol>          What this calls
+  meminerva neighborhood <symbol>     Structural context of a symbol
   meminerva between <from> <to>       Whole subgraph on some path between two symbols
                                       [--edge <kind|all>] [--max-hops N], default calls
   meminerva concepts                  List extracted domain concepts
