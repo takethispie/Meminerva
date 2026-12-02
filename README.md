@@ -467,11 +467,19 @@ At 1M LoC this is the difference between ~26 hours of checkpoint I/O and about h
 queryable `graph.sqlite` beside the JSON (95 MB, 6 s, `--sqlite` on `index` does it in the same pass), and
 `callers`/`callees` then answer from indexed SQL with a recursive CTE instead of materialising the corpus:
 
-| on the GeneLife index (49 MB, 99,334 edges) | |
-|---|---|
-| `callers GetPlayerId` loading `graph.json` | 574 ms |
-| the same, answered from `graph.sqlite` | **111 ms** |
-| identical answer | yes (37 callers, same list) |
+| on the GeneLife index (49 MB, 99,334 edges) | loading the graph | from `graph.sqlite` | |
+|---|---|---|---|
+| `callers GetPlayerId` | 577 ms | **112 ms** | 5.1× |
+| `callees AppearanceEndpoints.Me` | 577 ms | **167 ms** | 3.4× |
+| `find Wallet` | 555 ms | **118 ms** | 4.7× |
+| `neighborhood AppearanceEndpoints.Me` | 596 ms | **186 ms** | 3.2× |
+| `between AppearanceEndpoints.Me GetPlayerId` | 801 ms | **182 ms** | 4.4× |
+| output identical, line for line | | **yes** | |
+
+The same question answered by both paths is byte-identical, which took some deliberate work: the engine and the
+index now agree on *order* (nearest first, then by id) and on *caps* (a 25-of-37 bucket is cut after sorting,
+not during the walk), because two implementations that disagree about which 25 of 37 callers to show look like
+they disagree about the code.
 
 `graph.json` stays the artifact of record — diffable, greppable, what the merge tooling reads — and the
 side-car is disposable: delete it and the CLI falls back to loading. Exact ids and exact names resolve

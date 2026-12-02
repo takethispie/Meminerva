@@ -39,7 +39,9 @@ public sealed class MemoryQueryEngine : IMemoryQuery
             .Select(node => new SymbolSearchResult { Node = node, Score = Score(node, q) })
             .Where(r => r.Score > 0)
             .OrderByDescending(r => r.Score)
-            .ThenBy(r => r.Node.FullName)
+            // Ordinal, not culture: this order is a contract the SQLite path has to reproduce, and a culture-
+            // sensitive tie-break makes equal scores come out differently depending on the process locale.
+            .ThenBy(r => r.Node.FullName, StringComparer.Ordinal)
             .Take(limit)
             .ToList();
     }
@@ -321,7 +323,7 @@ public sealed class MemoryQueryEngine : IMemoryQuery
     {
         var seen = new HashSet<string> { symbolId };
         var frontier = new List<string> { symbolId };
-        var result = new List<GraphNode>();
+        var found = new List<(int Depth, GraphNode Node)>();
 
         for (int d = 0; d < Math.Max(1, depth); d++)
         {
@@ -334,13 +336,20 @@ public sealed class MemoryQueryEngine : IMemoryQuery
                     var other = incoming ? e.SourceId : e.TargetId;
                     if (!seen.Add(other)) continue;
                     next.Add(other);
-                    if (_graph.Node(other) is { } node) result.Add(node);
+                    if (_graph.Node(other) is { } node) found.Add((d, node));
                 }
             }
             frontier = next;
             if (frontier.Count == 0) break;
         }
-        return result;
+
+        // Nearest first, then by id: a caller two hops away is a weaker claim than a direct one, and the order
+        // has to be reproducible - the SQLite path produces exactly this order, so the two cannot drift.
+        return found
+            .OrderBy(f => f.Depth)
+            .ThenBy(f => f.Node.Id, StringComparer.Ordinal)
+            .Select(f => f.Node)
+            .ToList();
     }
 
     private IReadOnlyList<GraphNode> Sources(IEnumerable<GraphEdge> edges) =>

@@ -287,6 +287,14 @@ try
         case "find":
         {
             var name = positionals.FirstOrDefault() ?? "";
+            if (SqliteGraphQuery.TryOpen(artifactDir) is { } findIndex)
+            {
+                // Same ranking, same order, without loading the corpus.
+                foreach (var hit in findIndex.FindSymbol(name))
+                    Console.WriteLine($"  ({hit.Score:F2}) {hit.Node.Kind} {hit.Node.FullName}  {hit.Node.Id}");
+                break;
+            }
+
             var graph = await RequireGraph(store, graphPath);
             var engine = new MemoryQueryEngine(graph);
             foreach (var hit in engine.FindSymbol(name))
@@ -322,20 +330,25 @@ try
 
         case "neighborhood":
         {
+            var reference = positionals.FirstOrDefault() ?? "";
+            if (SqliteGraphQuery.TryOpen(artifactDir) is { } neighbourhoodIndex
+                && neighbourhoodIndex.FindUnique(reference) is { } nearby)
+            {
+                PrintNeighborhood(neighbourhoodIndex.Neighborhood(nearby.Id));
+                break;
+            }
+
+            // Unresolved, or ambiguous: the resolver ranks and reports, and that needs the graph.
+
             var graph = await RequireGraph(store, graphPath);
-            var resolution = new MemoryQueryEngine(graph).ResolveSymbol(positionals.FirstOrDefault() ?? "");
+            var resolution = new MemoryQueryEngine(graph).ResolveSymbol(reference);
             if (!resolution.IsResolved)
             {
                 Console.Error.WriteLine(ExplainResolution(resolution));
                 return 1;
             }
 
-            var ctx = new NeighborhoodBuilder(graph).Build(resolution.Node!.Id);
-            Console.WriteLine($"Target: {ctx.Target.FullName}");
-            Console.WriteLine($"Declaring type: {ctx.DeclaringType?.Name ?? "-"}");
-            Console.WriteLine($"Callers: {string.Join(", ", ctx.Callers.Select(c => c.Name))}");
-            Console.WriteLine($"Callees: {string.Join(", ", ctx.Callees.Select(c => c.Name))}");
-            Console.WriteLine($"Namespace peers: {string.Join(", ", ctx.NamespacePeers.Select(n => n.Name))}");
+            PrintNeighborhood(new NeighborhoodBuilder(graph).Build(resolution.Node!.Id));
             break;
         }
 
@@ -346,6 +359,19 @@ try
             // get wrong, and there is no reason for it - the resolver below is the same one `find` uses.
             var fromRef = positionals.ElementAtOrDefault(0) ?? "";
             var toRef = positionals.ElementAtOrDefault(1) ?? "";
+
+            if (SqliteGraphQuery.TryOpen(artifactDir) is { } pathIndex
+                && pathIndex.FindUnique(fromRef) is { } pathFrom
+                && pathIndex.FindUnique(toRef) is { } pathTo)
+            {
+                PrintSubgraph(
+                    pathIndex.Between(pathFrom.Id, pathTo.Id, edgeFilter.Count > 0 ? edgeFilter : null, maxHops),
+                    pathFrom.Id, pathTo.Id);
+                break;
+            }
+
+            // Either reference unresolved or ambiguous: ranking decides, and ranking needs the graph.
+
             var graph = await RequireGraph(store, graphPath);
             var engine = new MemoryQueryEngine(graph);
             var fromResolution = engine.ResolveSymbol(fromRef);
@@ -364,26 +390,7 @@ try
             var from = fromResolution.Node!.Id;
             var to = toResolution.Node!.Id;
             var walked = edgeFilter.Count > 0 ? edgeFilter : null;
-            var subgraph = engine.GetSubgraphBetween(from, to, walked, maxHops);
-
-            if (!subgraph.HasPath)
-            {
-                Console.WriteLine($"No path from {from} to {to} over {string.Join(", ", subgraph.Kinds).ToLowerInvariant()}.");
-                Console.WriteLine("Nothing connects them in that direction. Try the other order, or --edge all.");
-                break;
-            }
-
-            Console.WriteLine($"{subgraph.Nodes.Count} node{(subgraph.Nodes.Count == 1 ? "" : "s")} and " +
-                              $"{subgraph.Edges.Count} edge{(subgraph.Edges.Count == 1 ? "" : "s")} between {from} and {to}");
-            Console.WriteLine($"  walked edge kinds: {string.Join(", ", subgraph.Kinds).ToLowerInvariant()}");
-            foreach (var node in subgraph.Nodes)
-                Console.WriteLine($"  {subgraph.RoleOf(node.Id),-12} {node.Kind,-9} {node.FullName}  [{node.Id}]");
-            if (subgraph.Edges.Count > 0)
-            {
-                Console.WriteLine("  edges:");
-                foreach (var edge in subgraph.Edges)
-                    Console.WriteLine($"    {graph.Node(edge.SourceId)?.FullName ?? edge.SourceId} -> {graph.Node(edge.TargetId)?.FullName ?? edge.TargetId}  ({edge.Kind.ToString().ToLowerInvariant()})");
-            }
+            PrintSubgraph(engine.GetSubgraphBetween(from, to, walked, maxHops), from, to);
             break;
         }
 
@@ -624,6 +631,47 @@ static void PrintStats(CodeGraph graph)
     }
 }
 
+/// <summary>
+/// The neighborhood report, shared by the in-memory builder and the SQLite index, so the two paths cannot drift
+/// into printing different shapes from the same data.
+/// </summary>
+static void PrintNeighborhood(NeighborhoodContext ctx)
+{
+    Console.WriteLine($"Target: {ctx.Target.FullName}");
+    Console.WriteLine($"Declaring type: {ctx.DeclaringType?.Name ?? "-"}");
+    Console.WriteLine($"Callers: {string.Join(", ", ctx.Callers.Select(c => c.Name))}");
+    Console.WriteLine($"Callees: {string.Join(", ", ctx.Callees.Select(c => c.Name))}");
+    Console.WriteLine($"Namespace peers: {string.Join(", ", ctx.NamespacePeers.Select(n => n.Name))}");
+}
+
+/// <summary>The between-symbols report, shared by both paths for the same reason.</summary>
+static void PrintSubgraph(PathSubgraph subgraph, string from, string to)
+{
+    var kinds = string.Join(", ", subgraph.Kinds).ToLowerInvariant();
+    if (!subgraph.HasPath)
+    {
+        Console.WriteLine($"No path from {from} to {to} over {kinds}.");
+        Console.WriteLine("Nothing connects them in that direction. Try the other order, or --edge all.");
+        return;
+    }
+
+    Console.WriteLine($"{subgraph.Nodes.Count} node{(subgraph.Nodes.Count == 1 ? "" : "s")} and " +
+                      $"{subgraph.Edges.Count} edge{(subgraph.Edges.Count == 1 ? "" : "s")} between {from} and {to}");
+    Console.WriteLine($"  walked edge kinds: {kinds}");
+    foreach (var node in subgraph.Nodes)
+        Console.WriteLine($"  {subgraph.RoleOf(node.Id),-12} {node.Kind,-9} {node.FullName}  [{node.Id}]");
+
+    if (subgraph.Edges.Count == 0) return;
+
+    // Names come from the subgraph itself: every endpoint of an induced edge is on the path, so it is already
+    // in the node list - which is what lets this print identically with or without a graph in hand.
+    var names = subgraph.Nodes.ToDictionary(n => n.Id, n => n.FullName);
+    Console.WriteLine("  edges:");
+    foreach (var edge in subgraph.Edges)
+        Console.WriteLine($"    {(names.TryGetValue(edge.SourceId, out var s) ? s : edge.SourceId)} -> " +
+                          $"{(names.TryGetValue(edge.TargetId, out var t) ? t : edge.TargetId)}  ({edge.Kind.ToString().ToLowerInvariant()})");
+}
+
 static string Duration(TimeSpan value) =>
     value.TotalHours >= 1 ? value.ToString(@"h\:mm\:ss") : value.ToString(@"m\:ss");
 
@@ -632,28 +680,13 @@ static string Truncate(string text, int max) =>
 
 /// <summary>
 /// Answer callers/callees straight from the SQLite side-car. Returns false - and the caller falls back to the
-/// in-memory resolver - whenever this path cannot be certain: no exact match for the reference, so fuzzy
-/// ranking has to decide. An ambiguous name is answered here, as a refusal with candidates, which is the same
-/// contract the resolver keeps.
+/// in-memory resolver - unless the reference names exactly one symbol, so that ambiguity is always reported by
+/// the resolver, with its ranking and its candidates, rather than by a second opinion here.
 /// </summary>
 static bool TryAnswerFromIndex(SqliteGraphQuery index, string verb, string reference, out int exitCode)
 {
     exitCode = 0;
-    if (string.IsNullOrWhiteSpace(reference)) return false;
-
-    var matches = index.FindExact(reference);
-    if (matches.Count == 0) return false;
-
-    if (matches.Count > 1)
-    {
-        Console.Error.WriteLine(
-            $"'{reference}' matches {matches.Count} symbols - give more of the name, or pass an id:\n" +
-            string.Join("\n", matches.Select(n => $"  {n.Kind}  {n.FullName}  [{n.Id}]")));
-        exitCode = 1;
-        return true;
-    }
-
-    var node = matches[0];
+    if (index.FindUnique(reference) is not { } node) return false;
     var nodes = verb == "callers" ? index.Callers(node.Id) : index.Callees(node.Id);
     Console.WriteLine($"{verb} of {node.FullName}: {nodes.Count}");
     foreach (var n in nodes.Take(40)) Console.WriteLine($"  {n.Kind} {n.FullName}");

@@ -25,40 +25,48 @@ public sealed class NeighborhoodBuilder
         if (target.DeclaringTypeId is not null)
             ctx.DeclaringType = _graph.Node(target.DeclaringTypeId);
 
-        ctx.Callers = Walk(target.Id, incoming: true, hops, maxPerBucket);
-        ctx.Callees = Walk(target.Id, incoming: false, hops, maxPerBucket);
+        // Each bucket is capped, and an arbitrary cap is not reproducible: two implementations (this one and the
+        // SQLite index) then hand back different members of a large bucket, which reads as a disagreement about
+        // the code rather than about ordering. Ordering by id before the cap makes the cut deterministic.
+        // Walk with no cap and cut afterwards: capping first keeps whichever nodes the walk happened to reach
+        // first, which is not reproducible across implementations - the SQLite index would keep a different 25 of
+        // 37 callers and the two would look like they disagreed about the code.
+        ctx.Callers = Walk(target.Id, incoming: true, hops, cap: int.MaxValue)
+            .OrderBy(n => n.Id, StringComparer.Ordinal).Take(maxPerBucket).ToList();
+        ctx.Callees = Walk(target.Id, incoming: false, hops, cap: int.MaxValue)
+            .OrderBy(n => n.Id, StringComparer.Ordinal).Take(maxPerBucket).ToList();
 
         ctx.BaseTypes = _graph.Outgoing(target.Id)
             .Where(e => e.Kind is EdgeKind.Inherits or EdgeKind.Implements)
             .Select(e => _graph.Node(e.TargetId))
             .Where(n => n is not null).Select(n => n!)
-            .Take(maxPerBucket).ToList();
+            .OrderBy(n => n.Id, StringComparer.Ordinal).Take(maxPerBucket).ToList();
 
         if (target.DeclaringTypeId is not null)
             ctx.Siblings = _graph.Outgoing(target.DeclaringTypeId, EdgeKind.Contains)
                 .Select(e => _graph.Node(e.TargetId))
                 .Where(n => n is not null && n.Id != target.Id).Select(n => n!)
-                .Take(maxPerBucket).ToList();
+                .OrderBy(n => n.Id, StringComparer.Ordinal).Take(maxPerBucket).ToList();
 
         if (target.Namespace is not null)
             ctx.NamespacePeers = _graph.Nodes.Values
                 .Where(n => n.Namespace == target.Namespace && n.Kind == NodeKind.Type && n.Id != target.Id)
-                .Take(maxPerBucket).ToList();
+                .OrderBy(n => n.Id, StringComparer.Ordinal).Take(maxPerBucket).ToList();
 
         ctx.References = _graph.Outgoing(target.Id, EdgeKind.References)
             .Select(e => _graph.Node(e.TargetId))
             .Where(n => n is not null).Select(n => n!)
-            .DistinctBy(n => n.Id).Take(maxPerBucket).ToList();
+            .DistinctBy(n => n.Id).OrderBy(n => n.Id, StringComparer.Ordinal).Take(maxPerBucket).ToList();
 
         ctx.ReferencedBy = _graph.Incoming(target.Id, EdgeKind.References)
             .Select(e => _graph.Node(e.SourceId))
             .Where(n => n is not null).Select(n => n!)
-            .DistinctBy(n => n.Id).Take(maxPerBucket).ToList();
+            .DistinctBy(n => n.Id).OrderBy(n => n.Id, StringComparer.Ordinal).Take(maxPerBucket).ToList();
 
         return ctx;
     }
 
-    private List<GraphNode> Walk(string startId, bool incoming, int hops, int max)
+    private List<GraphNode> Walk(string startId, bool incoming, int hops, int cap)
     {
         var seen = new HashSet<string> { startId };
         var frontier = new List<string> { startId };
@@ -77,7 +85,7 @@ public sealed class NeighborhoodBuilder
                     next.Add(other);
                     var n = _graph.Node(other);
                     if (n is not null) result.Add(n);
-                    if (result.Count >= max) return result;
+                    if (result.Count >= cap) return result;
                 }
             }
             frontier = next;
